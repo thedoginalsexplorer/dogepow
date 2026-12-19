@@ -627,7 +627,7 @@ def compute_pps_credit(current_reward: int, full_target: int, share_target: int,
 def min_payout_for_token(token_id: int, divisibility: int = 8, per_claim: int = 0) -> int:
     """Minimum pending balance (base units) before a miner can withdraw on-chain."""
     if token_id == 0:
-        return 1 * (10 ** 8)  # 1 WORK (1% of a 100 WORK claim)
+        return 1 * (10 ** 8)  # 1 WORK (a small part of a 2,500 WORK claim; a withdrawal costs ~0.04 DOGE)
     unit = 10 ** min(max(divisibility, 0), 8)
     if per_claim > 0:
         return max(1, min(max(1, per_claim // 100), 1 * unit))

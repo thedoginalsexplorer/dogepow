@@ -35,14 +35,14 @@ shows WORK, deployed tokens and LP shares, and never spends a coin carrying them
   to the miner's payout address. Any SHA-256 stratum miner can work on it unchanged.
 - **A solution** is a header whose double SHA-256 is at or below the target. It is claimed with an
   OP_RETURN message (`DPW` 0x01) in a Dogecoin transaction whose payout output pays the committed
-  address. A valid claim mints 100 WORK there; the reward halves every 210,000 claims.
+  address. A valid claim mints 2,500 WORK there; the reward halves every 200,000 claims (max supply 1 billion WORK).
 - **Claim from your own wallet, within about 7 days.** A claim must confirm within 10,080 blocks of its
   anchor, and the miner's own wallet pays its network fee. On the public pool, solutions are claimed
   on [DPAYMARKET](https://dpaymarket.xyz/dogepow) from the wallet whose address mined them. A claim's
   work must meet the harder of its anchor's difficulty and the difficulty when it is claimed.
 - **Difficulty** starts at 1,000,000 and retargets every 720 blocks (about 12 hours) toward one claim
   every 10 blocks, about one every 10 minutes like Bitcoin (at most 4× per step), so the reward halves
-  about every 4 years. At most 20 claims count per block.
+  about every 3.8 years. At most 20 claims count per block.
 - **WORK lives on outputs.** A transfer message moves amounts between outputs; a spend without one
   moves it all to the first non-OP_RETURN output.
 

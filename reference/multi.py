@@ -335,7 +335,7 @@ class Multi:
             why = "start_difficulty below 1"
         elif self.tok_start_target(max(f["start_difficulty"], 1)) == 0:
             why = "start_difficulty too high"
-        cost = deploy_cost(len(tick))
+        cost = deploy_cost(len(tick), self.p["reward"])
         if why is None and unalloc.get(0, 0) < cost:
             why = "not enough WORK"
         if why is not None:
@@ -536,9 +536,11 @@ class Multi:
 U64M = (1 << 64) - 1
 
 
-def deploy_cost(n: int) -> int:
-    w = {1: 1_000, 2: 500, 3: 100, 4: 50}.get(n, 10)
-    return w * 10**8
+def deploy_cost(n: int, reward0: int) -> int:
+    """WORK locked by a DEPLOY, in claim rewards: 10 / 5 / 1 / 1/2 / 1/10 of REWARD_0 by ticker length
+    (mainnet: 25,000 / 12,500 / 2,500 / 1,250 / 250 WORK)."""
+    tenths = {1: 100, 2: 50, 3: 10, 4: 5}.get(n, 1)
+    return reward0 * tenths // 10
 
 
 def out_refs(ops):

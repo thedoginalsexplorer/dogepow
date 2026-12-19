@@ -42,17 +42,17 @@ Design goals:
 | `MAX_PER_BLOCK` | 20 | Valid claims counted per block; later ones in the block are void |
 | `START_DIFFICULTY` | 1,000,000 | About one solution an hour for one 1.2 TH/s Bitaxe |
 | `DECIMALS` | 8 | WORK amounts are integers of 10⁻⁸ WORK |
-| `REWARD_0` | 100 WORK | Reward for each of the first `HALVING` claims |
-| `HALVING` | 210,000 claims | The reward halves after every 210,000 valid claims |
-| Max supply | → 42,000,000 WORK | Sum of the halving series; the reward stops when it rounds to 0 |
+| `REWARD_0` | 2,500 WORK | Reward for each of the first `HALVING` claims |
+| `HALVING` | 200,000 claims | The reward halves after every 200,000 valid claims |
+| Max supply | → 1,000,000,000 WORK | Sum of the halving series (999,999,999.974 WORK in base units, over 38 halvings); the reward stops when it rounds to 0 |
 
-At one claim every 10 blocks (about 144 a day), each halving period lasts about 4 years, as in Bitcoin.
+At one claim every 10 blocks (about 144 a day), each halving period lasts about 3.8 years, close to Bitcoin's 4.
 
 The multi-token rules (§9–§13) add these launch values:
 
 | Name | Value | Meaning |
 |---|---|---|
-| Deploy cost | 1,000 / 500 / 100 / 50 / 10 WORK | WORK locked by a DEPLOY, by ticker length 1 / 2 / 3 / 4 / 5–12 (§10); it seeds the token's pool |
+| Deploy cost | 25,000 / 12,500 / 2,500 / 1,250 / 250 WORK | WORK locked by a DEPLOY, by ticker length 1 / 2 / 3 / 4 / 5–12 (§10); it seeds the token's pool |
 | Supply bound | `max_supply + max(1, max_supply / 10) ≤ 2^64 − 1` | `max_supply = per_claim × max_claims`; the mint-out pool floor must fit in 64 bits too (§10) |
 | Token anchor | `max(LAUNCH_HEIGHT, deploy_height) ≤ anchor` | A token claim cannot use an anchor from before its DEPLOY confirmed (§11.3) |
 | `MAX_PER_BLOCK` per token | 20 | Counted separately for each token, and separately from WORK (§11.3) |
@@ -359,11 +359,11 @@ the new token's `pool_work` reserve:
 
 | Ticker length | Cost |
 |---|---|
-| 1 | 1,000 WORK |
-| 2 | 500 WORK |
-| 3 | 100 WORK |
-| 4 | 50 WORK |
-| 5–12 | 10 WORK |
+| 1 | 25,000 WORK |
+| 2 | 12,500 WORK |
+| 3 | 2,500 WORK |
+| 4 | 1,250 WORK |
+| 5–12 | 250 WORK |
 
 The deploy is rejected, and nothing is taken, when the ticker has a character outside `A`–`Z` and `0`–`9`,
 is `WORK`, is already deployed, divisibility is above 8, `per_claim` or `max_claims` is 0,
@@ -541,8 +541,8 @@ events of §6. `vectors/multitoken.json` holds a synthetic regtest chain and the
 ## 17. Open questions
 
 1. The final protocol name and the base token's ticker (WORK is kept for launch).
-2. ~~Supply schedule~~: decided, `REWARD_0` = 100 WORK, `HALVING` = 210,000 claims, 8 decimals
-   (42,000,000 WORK max supply).
+2. ~~Supply schedule~~: decided 2026-12-19, `REWARD_0` = 2,500 WORK, `HALVING` = 200,000 claims, 8 decimals
+   (1,000,000,000 WORK max supply). Deploy costs scaled with it (one claim's reward deploys a 3-letter ticker).
 3. ~~`LAUNCH_HEIGHT`~~: decided, mainnet block 6,505,000; tested on regtest instead of testnet.
 4. ~~`BLOCKS_PER_CLAIM`~~: decided 2026-12-18, one claim every 10 blocks (halvings about every 4 years).
 5. ~~Who pays claim fees~~: decided, in Solo mode each miner claims from their own wallet and pays the
