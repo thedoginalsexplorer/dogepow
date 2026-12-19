@@ -42,7 +42,7 @@ PPS_CANCEL_COOLDOWN_SEC = 10  # cooldown after cancelling before re-preparing
 PPS_QUOTE_TTL_SEC = 120  # 120s for non-locking withdraw quote (B9)
 PPS_EN1_LEASE_TTL_SEC = 600  # 10 min server-issued en1 lease (B6)
 PPS_EN1_LEASE_MAX = 10_000
-PPS_SHARE_RPM = int(os.environ.get('DOGEPOW_PPS_SHARE_RPM', '30'))  # per-IP /pps/share rate limit (B5)
+PPS_SHARE_RPM = int(os.environ.get('DOGEPOW_PPS_SHARE_RPM', '120'))  # per-IP /pps/share rate limit (B5)
 PPS_PREPARE_RPM = int(os.environ.get('DOGEPOW_PPS_PREPARE_RPM', '10'))  # per-IP /pps/withdraw/prepare rate limit (B5)
 PPS_BROADCAST_TIMEOUT_SEC = 600  # re-queue dropped claim tx after 10 min (B7)
 DEFAULT_WALLET_PATH = (
@@ -634,9 +634,23 @@ def min_payout_for_token(token_id: int, divisibility: int = 8, per_claim: int = 
     return max(1, 1 * unit)
 
 
-def browser_share_target(full_target: int, reward: int, device: str = "cpu", max_target: int = d.DIFF1_TARGET) -> int:
+def parse_share_diff(raw) -> float | None:
+    """A share difficulty a browser miner asks for (its own speed decides it), or None."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
+
+
+def browser_share_target(full_target: int, reward: int, device: str = "cpu", max_target: int = d.DIFF1_TARGET,
+                         want_diff: float | None = None) -> int:
     """Pick a browser-friendly share target so phones/CPUs/GPUs get steady accepted shares
     while ensuring credit >= 1 base unit whenever possible.
+
+    `want_diff`: a fast device asks for a harder share (fewer submissions, each credited in
+    proportion, since credit follows the share target). It can only make shares harder than the
+    device default, never easier, and never harder than a full solution.
     """
     # Browser CPU: ~500 kH/s -> ~4M hashes/share (~8s) -> diff ~0.001 -> target = DIFF1_TARGET * 1000
     # Browser GPU: ~20 MH/s -> ~80M hashes/share (~4s) -> diff ~0.02 -> target = DIFF1_TARGET * 50
@@ -645,6 +659,8 @@ def browser_share_target(full_target: int, reward: int, device: str = "cpu", max
         desired = min(max_256, d.DIFF1_TARGET * 50)
     else:
         desired = min(max_256, d.DIFF1_TARGET * 1000)
+    if want_diff is not None:
+        desired = min(desired, max(1, int(d.DIFF1_TARGET / want_diff)))
     # Never easier than what still produces >= 1 base unit of PPS credit (when reward > 0)
     if reward > 0 and full_target > 0:
         max_paying = (reward * full_target * (10_000 - PPS_FEE_BPS)) // 10_000
@@ -1442,7 +1458,8 @@ class PpsEngine:
             if l_addr != address or l_tid != int(token_id):
                 raise ValueError("en1 lease does not match address or tokenId")
 
-    def make_browser_job(self, token_ref: int | str, miner_address: str | None = None, device: str = "cpu") -> dict:
+    def make_browser_job(self, token_ref: int | str, miner_address: str | None = None, device: str = "cpu",
+                         want_diff: float | None = None) -> dict:
         if miner_address:
             decode_address(miner_address, self.network)
         meta = self._token_meta(token_ref)
@@ -1457,7 +1474,7 @@ class PpsEngine:
         bits = int(meta["bits"])
         reward = int(meta["reward"])
         max_target = ref.PARAMS.get(self.network, ref.PARAMS["mainnet"])["max_target"]
-        share_target = browser_share_target(full_target, reward, device=device, max_target=max_target)
+        share_target = browser_share_target(full_target, reward, device=device, max_target=max_target, want_diff=want_diff)
         expected_credit = compute_pps_credit(reward, full_target, share_target, self.fee_bps)
         share_diff = float(d.DIFF1_TARGET) / float(max(share_target, 1))
         claim_work = int(meta.get("claim_work", 0) or 0)
@@ -2412,9 +2429,10 @@ async def start_pps_http_server(
                 tok_q = (qs.get("token") or ["0"])[0].strip()
                 addr_q = (qs.get("address") or [""])[0].strip() or None
                 dev_q = (qs.get("device") or ["cpu"])[0].strip().lower()
+                diff_q = parse_share_diff((qs.get("diff") or [None])[0])
                 tok_ref: int | str = int(tok_q) if tok_q.isdigit() else tok_q
                 try:
-                    job = engine.make_browser_job(tok_ref, miner_address=addr_q, device=dev_q)
+                    job = engine.make_browser_job(tok_ref, miner_address=addr_q, device=dev_q, want_diff=diff_q)
                     writer.write(_http_response(200, "OK", job))
                 except ValueError as e:
                     writer.write(_http_response(400, "Bad Request", {"error": str(e)}))
@@ -2443,7 +2461,8 @@ async def start_pps_http_server(
                     if not meta:
                         raise ValueError(f"Unknown token_id {token_id}")
                     max_target = ref.PARAMS.get(engine.network, ref.PARAMS["mainnet"])["max_target"]
-                    share_target = browser_share_target(int(meta["full_target"]), int(meta["reward"]), device=dev_q, max_target=max_target)
+                    share_target = browser_share_target(int(meta["full_target"]), int(meta["reward"]), device=dev_q, max_target=max_target,
+                                                        want_diff=parse_share_diff(data.get("shareDiff")))
                     res = await asyncio.to_thread(
                         engine.verify_and_record_share,
                         address=addr,

@@ -129,6 +129,23 @@ class TestPps(unittest.TestCase):
                     (address, token_id, ticker, divisibility, str(amount), str(amount), now),
                 )
 
+    def test_browser_miner_may_ask_for_harder_shares_only(self):
+        full = d.DIFF1_TARGET // 1_000_000
+        reward = 100 * 10**8
+        base = pps.browser_share_target(full, reward, "gpu")
+        # a fast phone asks for harder shares: fewer of them, each credited in proportion
+        hard = pps.browser_share_target(full, reward, "gpu", want_diff=0.32)
+        self.assertLess(hard, base)
+        a = pps.compute_pps_credit(reward, full, base, pps.PPS_FEE_BPS)
+        b = pps.compute_pps_credit(reward, full, hard, pps.PPS_FEE_BPS)
+        self.assertAlmostEqual(b / a, (d.DIFF1_TARGET / hard) / (d.DIFF1_TARGET / base), delta=0.1)
+        # never easier than the device default, never harder than a full solution
+        self.assertEqual(pps.browser_share_target(full, reward, "gpu", want_diff=1e-9), base)
+        self.assertEqual(pps.browser_share_target(full, reward, "gpu", want_diff=1e12), full)
+        for bad in ("nan", "inf", "-1", "0", "x", None, ""):
+            self.assertIsNone(pps.parse_share_diff(bad))
+        self.assertEqual(pps.parse_share_diff("0.25"), 0.25)
+
     def test_exact_integer_pps_math(self):
         reward = 100 * 10**8  # 100 WORK
         full_t = 1 << 200
