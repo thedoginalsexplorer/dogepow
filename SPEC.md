@@ -144,6 +144,11 @@ The targets are 256-bit integers. `DIFF1 = 0xFFFF × 2²⁰⁸`, Bitcoin's diffi
 - **Clamps:** the new target is clamped to `[T_e / 4, T_e × 4]` and to at most `DIFF1`.
 - **Rounding:** each epoch's target is rounded down through compact `bits`, so the target in force is
   `bits_to_target(target_to_bits(T))`.
+- **Which `T_e`:** `T_e` in the formula is the target in force for epoch `e`, the already-rounded value
+  (`T₀` too). The steps run in this order: multiply by `EPOCH / BLOCKS_PER_CLAIM`, divide by `max(C, 1)`,
+  clamp to `[T_e / 4, T_e × 4]` (both integer division and multiplication of the rounded `T_e`), cap at
+  `DIFF1`, then round through compact `bits`. An indexer that carries an unrounded target drifts within a
+  few epochs.
 - **Which target applies:** the header's `bits` are always the target of the epoch containing the
   anchor (that is what the miner hashed). The work hash must be at or below the **claim target**:
   `min(T_anchor_epoch, T_claim_epoch)`, where the claim epoch is the one containing `claim_height`.
@@ -159,6 +164,16 @@ known before anyone mines on that anchor.
 A transaction carries at most one DogePoW message: the first output whose script is
 `OP_RETURN <one push>`, where the push starts with `"DPW" | 0x01`. Dogecoin relays at most 80 bytes of
 OP_RETURN data.
+
+**One push** means the script is `OP_RETURN` (`0x6a`) followed by exactly one push and nothing else: a
+direct push (opcode `0x01`–`0x4b`, that many bytes) or `OP_PUSHDATA1` (`0x4c`, a length byte, that many
+bytes, up to 255; a non-minimal `OP_PUSHDATA1` still counts). The bytes after the opcode must be exactly
+the pushed length. `OP_PUSHDATA2`, `OP_PUSHDATA4`, `OP_0`, the small-number opcodes, or anything after the
+push make the output not a DogePoW message.
+
+**Coinbase transactions** carry no DogePoW message: indexers skip them. (A coinbase has no inputs that
+could hold WORK, tokens or LP shares, so this only means a CLAIM, DEPLOY or other section in a coinbase
+OP_RETURN does nothing.)
 
 The rest of the push is a list of sections. This section defines the three WORK sections; the
 multi-token sections `0x04`–`0x09` are in §9.1, and the full allocation across WORK, deployed tokens
@@ -305,7 +320,8 @@ amount: what the inputs hold.
   if one is given, otherwise to the first output that is not OP_RETURN, otherwise it is burned. This holds
   for a message with only legacy sections too, and for a transaction with no message.
 - Anything credited to an OP_RETURN output is burned. Burned LP shares are destroyed without withdrawing
-  reserves.
+  reserves, and they stay counted in `lp_total`: burning LP never lowers `lp_total`, so burned shares act
+  like `locked_lp` from then on.
 
 ### 9.4 Largest messages
 
@@ -460,8 +476,9 @@ liquidity provider. A pool that the protocol could not open at mint-out (its `lo
 
 Otherwise, for a pool that has opened at mint-out:
 
-- **Pool not open, and it is not the case above:** for example every LP share was burned, or a reserve
-  was emptied. The pool reopens with `work_in` and `token_in`, on top of any dust left in the reserves.
+- **Pool not open, and it is not the case above:** for example a reserve was emptied. (Burned LP shares
+  stay counted in `lp_total`, §9.3, so burning shares alone never closes a pool.) The pool reopens
+  with `work_in` and `token_in`, on top of any dust left in the reserves.
   `lp = isqrt(work_in × token_in)`.
 - **Pool not open, with `lp_total > 0` and both reserves above 0** (closed by a removal that emptied one
   reserve while shares remain), or **pool open**:
@@ -502,7 +519,7 @@ Payout: P2PKH hash of twenty `0x11` bytes, as in §7. Mainnet, token id 1, extra
 extranonce2 `00000000`.
 
 ```
-preimage             646f6765706f772d746f6b656e010000004450570101001111111111111111111111111111111111111000000010000000000
+preimage             646f6765706f772d746f6b656e010000004450570101001111111111111111111111111111111111111111000000010000000000
 merkle_root_internal cb369309010997df6dce2dcb6d07db1f42bf3e9018fae5f37b52dbbb9c264a22
 ```
 
