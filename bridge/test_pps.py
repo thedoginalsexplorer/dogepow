@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 import struct
 import sys
 import tempfile
@@ -109,6 +110,25 @@ class TestPps(unittest.TestCase):
         self._engines.append(eng)
         return eng
 
+    def _seed_confirmed_balance(self, eng: pps.PpsEngine, address: str, token_id: int, ticker: str, amount: int, divisibility: int = 8):
+        """Seed confirmed withdrawable balance (as if a pool claim confirmed on-chain)."""
+        now = int(time.time())
+        with eng.store._lock:
+            row = eng.store.conn.execute(
+                "SELECT earned, pending, shares FROM pps_balances WHERE address = ? AND token_id = ?",
+                (address, token_id),
+            ).fetchone()
+            if row:
+                eng.store.conn.execute(
+                    "UPDATE pps_balances SET earned = ?, pending = ?, updated_at = ? WHERE address = ? AND token_id = ?",
+                    (str(int(row["earned"]) + amount), str(int(row["pending"]) + amount), now, address, token_id),
+                )
+            else:
+                eng.store.conn.execute(
+                    "INSERT INTO pps_balances (address, token_id, ticker, divisibility, earned, paid, pending, estimated, shares, updated_at) VALUES (?, ?, ?, ?, ?, '0', ?, '0', 1, ?)",
+                    (address, token_id, ticker, divisibility, str(amount), str(amount), now),
+                )
+
     def test_exact_integer_pps_math(self):
         reward = 100 * 10**8  # 100 WORK
         full_t = 1 << 200
@@ -158,11 +178,13 @@ class TestPps(unittest.TestCase):
         self.assertTrue(res["accepted"])
         expected_credit = pps.compute_pps_credit(100 * 10**8, self.work_full_target, self.work_share_target, 200)
         self.assertEqual(int(res["credit"]), expected_credit)
-        self.assertEqual(int(res["pendingBalance"]), expected_credit)
+        self.assertEqual(int(res["pendingBalance"]), 0)
+        self.assertEqual(int(res["estimatedPending"]), expected_credit)
         self.assertEqual(res["workHash"], wh)
 
         # 2. Duplicate share MUST be rejected
         with self.assertRaisesRegex(ValueError, "Duplicate share"):
+            eng._issue_en1_lease("01020304", self.miner_addr, 0)
             eng.verify_and_record_share(
                 address=self.miner_addr, token_id=0, anchor_height=self.anchor_height,
                 anchor_hash=self.anchor_hash, anchor_time=self.anchor_time,
@@ -171,17 +193,19 @@ class TestPps(unittest.TestCase):
                 bits=self.work_full_bits, share_target=self.work_share_target, source="stratum",
             )
 
-        # 3. Valid deployed token (CATS, token_id=7) share
+        # 3. Valid deployed token (CATS, token_id=7) share (with server-issued en1 lease)
+        job_t = eng.make_browser_job(7, miner_address=self.miner_addr)
+        en1_t = bytes.fromhex(job_t["en1"])
         nonce_t, _ = mine_valid_share(
             network="mainnet", pool_wallet=eng.wallet, token_id=7,
             anchor_hash=self.anchor_hash, ntime=self.anchor_time + 6,
-            bits=self.tok_full_bits, share_target=self.tok_share_target,
+            bits=self.tok_full_bits, share_target=self.tok_share_target, en1=en1_t,
         )
         res_t = eng.verify_and_record_share(
             address=self.miner_addr, token_id=7, anchor_height=self.anchor_height,
             anchor_hash=self.anchor_hash, anchor_time=self.anchor_time,
             version=d.VERSION_BASE, ntime=self.anchor_time + 6,
-            en1=b"\x01\x02\x03\x04", en2=b"\x05\x06\x07\x08", nonce=nonce_t,
+            en1=en1_t, en2=b"\x05\x06\x07\x08", nonce=nonce_t,
             bits=self.tok_full_bits, share_target=self.tok_share_target, source="browser",
         )
         self.assertTrue(res_t["accepted"])
@@ -190,12 +214,14 @@ class TestPps(unittest.TestCase):
         self.assertEqual(int(res_t["credit"]), expected_tok)
 
         # 4. Low-difficulty share rejected
+        job_w = eng.make_browser_job(0, miner_address=self.miner_addr)
         with self.assertRaisesRegex(ValueError, "Share does not meet"):
+            eng._issue_en1_lease("01020304", self.miner_addr, 0)
             eng.verify_and_record_share(
                 address=self.miner_addr, token_id=0, anchor_height=self.anchor_height,
                 anchor_hash=self.anchor_hash, anchor_time=self.anchor_time,
                 version=d.VERSION_BASE, ntime=self.anchor_time + 5,
-                en1=b"\x01\x02\x03\x04", en2=b"\x05\x06\x07\x08", nonce=nonce,
+                en1=bytes.fromhex(job_w["en1"]), en2=b"\x05\x06\x07\x08", nonce=nonce,
                 bits=self.work_full_bits, share_target=1, source="browser",
             )
 
@@ -304,10 +330,11 @@ class TestPps(unittest.TestCase):
             full_target=self.work_full_target, reward=100 * 10**8, credit=50_000_000,
             is_solution=False, source="browser",
         )
-        with self.assertRaisesRegex(ValueError, "Minimum withdrawal"):
+        with self.assertRaisesRegex(ValueError, "below minimum payout"):
             asyncio.run(eng.prepare_withdraw(miner_addr, 0))
 
         # Credit 15 WORK -> total 15.5 WORK
+        self._seed_confirmed_balance(eng, miner_addr, 0, "WORK", 15 * 10**8)
         eng.store.record_share(
             work_hash="02" * 32, address=miner_addr, token_id=0, ticker="WORK", divisibility=8,
             anchor_height=self.anchor_height, share_target=self.work_share_target,
@@ -318,7 +345,7 @@ class TestPps(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             asyncio.run(eng.prepare_withdraw(miner_addr, 0))
         info = eng.miner_info(miner_addr)
-        self.assertEqual(int(info["balances"][0]["pending"]), 15 * 10**8 + 50_000_000)
+        self.assertEqual(int(info["balances"][0]["pending"]), 15 * 10**8)
 
         # Fund pool with WORK only (0 plain DOGE!) -> prepare + miner sign + finalize succeeds!
         tde.mode = "funded"
@@ -327,9 +354,10 @@ class TestPps(unittest.TestCase):
         self.assertEqual(prep["inputsToSign"], [{"index": 1, "sighashType": 1}])
         self.assertEqual(prep["poolGasKoinu"], pps.PPS_WITHDRAW_GAS_KOINU)
 
-        # Concurrent second withdraw must be rejected while reservation is active
-        with self.assertRaises(ValueError):
-            asyncio.run(eng.prepare_withdraw(miner_addr, 0))
+        # B9: Unauthenticated second prepare_withdraw does NOT lock balance; finalizing twice must fail
+        prep_dup = asyncio.run(eng.prepare_withdraw(miner_addr, 0))
+        self.assertTrue(prep_dup["ok"])
+        self.assertEqual(int(eng.miner_info(miner_addr)["balances"][0]["pending"]), 15 * 10**8)
 
         # Miner signs only input 1 and finalizes
         signed_psbt = self._miner_sign_psbt(prep["psbtHex"], miner_wallet, prep["inputsToSign"])
@@ -339,7 +367,7 @@ class TestPps(unittest.TestCase):
         self.assertEqual(len(broadcasted), 1)
         info2 = eng.miner_info(miner_addr)
         self.assertEqual(int(info2["balances"][0]["pending"]), 0)
-        self.assertEqual(int(info2["balances"][0]["paid"]), 15 * 10**8 + 50_000_000)
+        self.assertEqual(int(info2["balances"][0]["paid"]), 15 * 10**8)
         self.assertEqual(info2["recentPayouts"][0]["status"], "sent")
 
     def test_withdraw_tampering_and_reservation_lifecycle(self):
@@ -360,6 +388,7 @@ class TestPps(unittest.TestCase):
             node_call=lambda m, *a: dummy_prev.hex() if m == "getrawtransaction" else "ee" * 32,
             tde_client=FakeTde(),
         )
+        self._seed_confirmed_balance(eng, miner_addr, 0, "WORK", 10 * 10**8)
         eng.store.record_share(
             work_hash="09" * 32, address=miner_addr, token_id=0, ticker="WORK", divisibility=8,
             anchor_height=self.anchor_height, share_target=self.work_share_target,
@@ -392,7 +421,9 @@ class TestPps(unittest.TestCase):
         # 5. Expiry cleanup rolls back abandoned reservation
         prep2 = asyncio.run(eng.prepare_withdraw(miner_addr, 0))
         eng.store.conn.execute("UPDATE pps_withdraw_reservations SET expires_at = 1 WHERE id = ?", (prep2["reservationId"],))
-        self.assertEqual(eng.cleanup_expired_reservations(), 1)
+        eng._withdraw_quotes[prep2["reservationId"]]["expires_at"] = 1
+        eng._prune_withdraw_quotes()
+        self.assertNotIn(prep2["reservationId"], eng._withdraw_quotes)
         self.assertEqual(int(eng.miner_info(miner_addr)["balances"][0]["pending"]), 10 * 10**8)
 
     def test_pending_claim_sponsorship_at_zero_doge(self):
@@ -421,6 +452,7 @@ class TestPps(unittest.TestCase):
             anchor_hash=self.anchor_hash, ntime=self.anchor_time + 15,
             bits=self.work_full_bits, share_target=self.work_full_target,
         )
+        eng._issue_en1_lease("01020304", miner_addr, 0)
         eng.verify_and_record_share(
             address=miner_addr, token_id=0, anchor_height=self.anchor_height,
             anchor_hash=self.anchor_hash, anchor_time=self.anchor_time,
@@ -585,6 +617,7 @@ class TestPps(unittest.TestCase):
         try:
             # Queue one pending pool solution
             op_ret = d.op_return(d.claim_section(1, d.VERSION_BASE, self.anchor_height, self.anchor_time, bytes.fromhex("00000001"), bytes.fromhex("00000002"), 42))
+            self._seed_confirmed_balance(eng, miner1_addr, 0, "WORK", 5 * 10**8)
             eng.store.record_share(
                 work_hash="ff" * 32,
                 address=miner1_addr,
@@ -631,14 +664,13 @@ class TestPps(unittest.TestCase):
 
             # Anti-griefing: 3 uncompleted prepares in 120s allowed, 4th rejected
             self.assertEqual(pps.PPS_RESERVATION_TTL_SEC, 90)
-            for _ in range(pps.PPS_PREPARE_MAX_PER_WINDOW):
+            # 3. B9: Non-griefable prepare_withdraw never locks balance even on repeated calls
+            for _ in range(4):
                 w = asyncio.run(eng.prepare_withdraw(miner1_addr, 0))
-                asyncio.run(eng.cancel_withdraw(w["reservationId"], miner1_addr))
-            with self.assertRaisesRegex(RuntimeError, "Too many withdrawal attempts"):
-                asyncio.run(eng.prepare_withdraw(miner1_addr, 0))
+                self.assertTrue(w["ok"])
+            self.assertEqual(eng.store.get_balance(miner1_addr, 0)["pending"], 5 * 10**8)
         finally:
             eng.store.conn.close()
-
 
     def test_deployed_token_pps_and_lp_utxo_exclusion(self):
         """Pass 2 regression: deployed token (token_id=1) share verification, TOKEN_CLAIM,
@@ -718,6 +750,7 @@ class TestPps(unittest.TestCase):
                 if int.from_bytes(d.sha256d(hdr), "little") <= easy_target:
                     break
                 nonce += 1
+            eng._issue_en1_lease(en1.hex(), miner_addr, 1)
             res = eng.verify_and_record_share(
                 address=miner_addr, token_id=1, anchor_height=self.anchor_height, anchor_hash=self.anchor_hash, anchor_time=self.anchor_time,
                 version=d.VERSION_BASE, ntime=self.anchor_time, en1=en1, en2=en2, nonce=nonce, bits=bits,
@@ -726,6 +759,7 @@ class TestPps(unittest.TestCase):
             self.assertTrue(res["accepted"])
 
             # Credit 10 DOGE so miner exceeds min_payout (1 DOGE)
+            self._seed_confirmed_balance(eng, miner_addr, 1, "DOGE", 10 * 10**8)
             eng.store.record_share(
                 work_hash="aa" * 32, address=miner_addr, token_id=1, ticker="DOGE", divisibility=8,
                 anchor_height=self.anchor_height, share_target=tok_share_target, full_target=tok_full_target,
@@ -739,7 +773,7 @@ class TestPps(unittest.TestCase):
             self.assertEqual(int(prep["amount"]), 10 * 10**8)
 
             # Sign miner's input (index 1) with SIGHASH_ALL
-            r_row = eng.store.get_reservation(prep["reservationId"])
+            r_row = eng._withdraw_quotes[prep["reservationId"]]
             meta = r_row["meta"]
             outs = [(int(v), bytes.fromhex(s)) for v, s in meta["outputs"]]
             # Verify OP_RETURN contains SEC_TOKEN_EDICT (0x06) and SEC_POINTER (0x03)
@@ -766,6 +800,192 @@ class TestPps(unittest.TestCase):
             self.assertEqual(len(sent_txs), 1)
         finally:
             eng.store.conn.close()
+
+
+    def test_b2_b3_confirmed_claim_pplns_solvency_and_withholding_immunity(self):
+        """B2/B3: Shares earn estimatedPending only; withdrawable pending is strictly credited from 98% of confirmed pool claims."""
+        eng = self._make_engine()
+        miner_a = pps.PpsWallet(os.path.join(self.tmp.name, "ma.json"), "mainnet").address
+        miner_b = pps.PpsWallet(os.path.join(self.tmp.name, "mb.json"), "mainnet").address
+
+        # Miner A submits 3 shares, Miner B submits 1 share (same difficulty) -> 75% / 25% split
+        for i in range(3):
+            eng.store.record_share(
+                work_hash=f"a{i}" * 32, address=miner_a, token_id=0, ticker="WORK", divisibility=8,
+                anchor_height=self.anchor_height, share_target=self.work_share_target,
+                full_target=self.work_full_target, reward=100 * 10**8, credit=10**7,
+                is_solution=False, source="stratum",
+            )
+        # Withholding attacker (Miner B) submits a share without a confirmed claim -> 0 withdrawable!
+        eng.store.record_share(
+            work_hash="b0" * 32, address=miner_b, token_id=0, ticker="WORK", divisibility=8,
+            anchor_height=self.anchor_height, share_target=self.work_share_target,
+            full_target=self.work_full_target, reward=100 * 10**8, credit=10**7,
+            is_solution=True, source="stratum",
+            solution_payload={"op_return_hex": "6a00"}, claim_by_height=self.anchor_height + 1000,
+        )
+        self.assertEqual(eng.store.get_balance(miner_a, 0)["pending"], 0)
+        self.assertEqual(eng.store.get_balance(miner_b, 0)["pending"], 0)
+        self.assertGreater(eng.store.get_balance(miner_a, 0)["estimated"], 0)
+
+        # Now the pool's claim confirms on-chain (reward = 100 WORK -> 98 WORK net to miners)
+        sols = eng.store.list_queued_solutions()
+        self.assertEqual(len(sols), 1)
+        payouts = eng.store.distribute_confirmed_claim(sols[0]["id"], 100 * 10**8, fee_bps=200)
+        self.assertEqual(sum(payouts.values()), 98 * 10**8)
+        self.assertEqual(eng.store.get_balance(miner_a, 0)["pending"], 73_50000000)
+        self.assertEqual(eng.store.get_balance(miner_b, 0)["pending"], 24_50000000)
+
+        # Idempotency: re-distributing same confirmed claim MUST be a no-op
+        self.assertEqual(eng.store.distribute_confirmed_claim(sols[0]["id"], 100 * 10**8, fee_bps=200), {})
+        self.assertEqual(eng.store.get_balance(miner_a, 0)["pending"], 73_50000000)
+
+    def test_b4_explicit_stratum_password_token_selector(self):
+        """B4: Token selection comes strictly from password (t=TICKER), never worker name."""
+        import bridge
+        self.assertEqual(bridge.parse_stratum_password("x"), (False, None))
+        self.assertEqual(bridge.parse_stratum_password(""), (False, None))
+        self.assertEqual(bridge.parse_stratum_password("pps"), (True, None))
+        self.assertEqual(bridge.parse_stratum_password("t=cat"), (False, "CAT"))
+        self.assertEqual(bridge.parse_stratum_password("x,t=DOGE"), (False, "DOGE"))
+        self.assertEqual(bridge.parse_stratum_password("pps,t=cats"), (True, "CATS"))
+        self.assertEqual(bridge.parse_stratum_password("token=meme;mode=pps"), (True, "MEME"))
+        self.assertEqual(bridge.parse_stratum_password("t=WORK,pps"), (True, None))
+
+    def test_b5_post_pow_anchor_verification_and_rate_limiter(self):
+        """B5: verify_anchor_fn is NEVER called when PoW fails; SlidingWindowRateLimiter enforces caps."""
+        eng = self._make_engine()
+        job = eng.make_browser_job(0, miner_address=self.miner_addr)
+        en1 = bytes.fromhex(job["en1"])
+        rpc_calls = [0]
+
+        def fake_block_lookup(h: int):
+            rpc_calls[0] += 1
+            return {"height": h, "hash": self.anchor_hash, "time": self.anchor_time}
+
+        # Bad PoW (share_target=1) must fail BEFORE calling fake_block_lookup
+        with self.assertRaisesRegex(ValueError, "Share does not meet"):
+            eng._issue_en1_lease("01020304", self.miner_addr, 0)
+            eng.verify_and_record_share(
+                address=self.miner_addr, token_id=0, anchor_height=self.anchor_height,
+                anchor_hash=self.anchor_hash, anchor_time=self.anchor_time,
+                version=d.VERSION_BASE, ntime=self.anchor_time + 5,
+                en1=en1, en2=b"\x01\x02\x03\x04", nonce=0,
+                bits=self.work_full_bits, share_target=1, source="browser",
+                verify_anchor_fn=fake_block_lookup,
+            )
+        self.assertEqual(rpc_calls[0], 0)
+
+        # Rate limiter allows max_requests in window, blocks next, allows after window
+        lim = pps.SlidingWindowRateLimiter(max_requests=3, window_sec=60.0)
+        self.assertTrue(lim.allow("1.2.3.4", now=100.0))
+        self.assertTrue(lim.allow("1.2.3.4", now=101.0))
+        self.assertTrue(lim.allow("1.2.3.4", now=102.0))
+        self.assertFalse(lim.allow("1.2.3.4", now=103.0))
+        self.assertTrue(lim.allow("1.2.3.4", now=161.0))
+
+    def test_b6_server_issued_en1_lease_binding(self):
+        """B6: Browser shares require a valid server-issued en1 bound to (address, token_id)."""
+        eng = self._make_engine()
+        other_addr = pps.PpsWallet(os.path.join(self.tmp.name, "other.json"), "mainnet").address
+        job = eng.make_browser_job(0, miner_address=self.miner_addr)
+        en1 = bytes.fromhex(job["en1"])
+
+        # Arbitrary client-chosen en1 rejected
+        with self.assertRaisesRegex(ValueError, "Invalid or unissued en1"):
+            eng._issue_en1_lease("01020304", self.miner_addr, 0)
+            eng.verify_and_record_share(
+                address=self.miner_addr, token_id=0, anchor_height=self.anchor_height,
+                anchor_hash=self.anchor_hash, anchor_time=self.anchor_time,
+                version=d.VERSION_BASE, ntime=self.anchor_time + 5,
+                en1=b"\xde\xad\xbe\xef", en2=b"\x01\x02\x03\x04", nonce=0,
+                bits=self.work_full_bits, share_target=self.work_share_target, source="browser",
+            )
+
+        # Stolen en1 used by another address rejected
+        with self.assertRaisesRegex(ValueError, "does not match address or tokenId"):
+            eng.verify_and_record_share(
+                address=other_addr, token_id=0, anchor_height=self.anchor_height,
+                anchor_hash=self.anchor_hash, anchor_time=self.anchor_time,
+                version=d.VERSION_BASE, ntime=self.anchor_time + 5,
+                en1=en1, en2=b"\x01\x02\x03\x04", nonce=0,
+                bits=self.work_full_bits, share_target=self.work_share_target, source="browser",
+            )
+
+    def test_b7_safe_broadcast_rollback_and_dropped_claim_requeue(self):
+        """B7: Broadcast claim tracks status='broadcast', distributes on conf>=1, and re-queues if dropped."""
+        eng = self._make_engine()
+        eng.store.record_share(
+            work_hash="cc" * 32, address=self.miner_addr, token_id=0, ticker="WORK", divisibility=8,
+            anchor_height=self.anchor_height, share_target=self.work_share_target,
+            full_target=self.work_full_target, reward=100 * 10**8, credit=10**8,
+            is_solution=True, source="stratum",
+            solution_payload={"op_return_hex": "6a00"}, claim_by_height=self.anchor_height + 1000,
+        )
+        sol_id = eng.store.list_queued_solutions()[0]["id"]
+        eng.store.mark_solution(sol_id, "broadcast", claim_txid="dd" * 32)
+        # Simulate confirmation >= 1
+        eng.node_call = lambda m, *a: {"confirmations": 2} if m == "getrawtransaction" else None
+        conf, req = eng.reconcile_broadcast_claims()
+        self.assertEqual((conf, req), (1, 0))
+        self.assertEqual(eng.store.get_balance(self.miner_addr, 0)["pending"], 98 * 10**8)
+
+        # Simulate dropped claim past timeout -> re-queued
+        eng.store.record_share(
+            work_hash="ee" * 32, address=self.miner_addr, token_id=0, ticker="WORK", divisibility=8,
+            anchor_height=self.anchor_height, share_target=self.work_share_target,
+            full_target=self.work_full_target, reward=100 * 10**8, credit=10**8,
+            is_solution=True, source="stratum",
+            solution_payload={"op_return_hex": "6a00"}, claim_by_height=self.anchor_height + 1000,
+        )
+        sol2_id = eng.store.list_queued_solutions()[0]["id"]
+        eng.store.mark_solution(sol2_id, "broadcast", claim_txid="ff" * 32)
+        with eng.store._lock:
+            eng.store.conn.execute("UPDATE pps_pool_solutions SET broadcast_at = ? WHERE id = ?", (int(time.time()) - 700, sol2_id))
+        def fail_rpc(m, *a):
+            raise RuntimeError("No such mempool or blockchain transaction")
+        eng.node_call = fail_rpc
+        conf2, req2 = eng.reconcile_broadcast_claims()
+        self.assertEqual((conf2, req2), (0, 1))
+        self.assertEqual(eng.store.get_solution(sol2_id)["status"], "queued")
+
+    def test_b8_b9_thread_safe_sqlite_and_non_griefable_prepare_withdraw(self):
+        """B8 & B9: Concurrent SQLite threads succeed cleanly; prepare_withdraw does NOT lock miner balance."""
+        import concurrent.futures
+        eng = self._make_engine()
+        self._seed_confirmed_balance(eng, self.miner_addr, 0, "WORK", 5 * 10**8)
+
+        # B8: 8 threads hammering record_share + get_balance concurrently
+        def worker(i: int):
+            wh = f"{i:064x}"
+            eng.store.record_share(
+                work_hash=wh, address=self.miner_addr, token_id=0, ticker="WORK", divisibility=8,
+                anchor_height=self.anchor_height, share_target=self.work_share_target,
+                full_target=self.work_full_target, reward=100 * 10**8, credit=100,
+                is_solution=False, source="stratum",
+            )
+            return eng.store.get_balance(self.miner_addr, 0)["shares"]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(worker, range(40)))
+        self.assertEqual(len(results), 40)
+
+        # B9: Unauthenticated prepare_withdraw does NOT deduct or lock pending balance!
+        pool_utxo_tx = pps.build_unsigned_tx([("11" * 32, 0)], [(1_000_000, eng.wallet.script_pubkey())])
+        miner_w = pps.PpsWallet(os.path.join(self.tmp.name, "b9m.json"), "mainnet")
+        self._seed_confirmed_balance(eng, miner_w.address, 0, "WORK", 5 * 10**8)
+        miner_utxo_tx = pps.build_unsigned_tx([("22" * 32, 0)], [(10_000_000, miner_w.script_pubkey())])
+        eng._pool_utxos = lambda: ([], {0: [{"txid": "aa" * 32, "vout": 0, "satoshis": 1_000_000, "amount": 10 * 10**8, "has_other_token": False}]})
+        eng._address_plain_utxos = lambda a: [{"txid": "bb" * 32, "vout": 0, "satoshis": 10_000_000}]
+        eng._get_prev_tx_bytes = lambda txid: pool_utxo_tx if txid == "aa" * 32 else miner_utxo_tx
+        eng.node_call = lambda m, *a: "00" * 32
+
+        # Attacker calls prepare_withdraw 3 times for victim -> victim's balance stays 5 WORK and victim can still prepare!
+        for _ in range(3):
+            q = asyncio.run(eng.prepare_withdraw(miner_w.address, 0))
+            self.assertTrue(q["ok"])
+            self.assertEqual(eng.store.get_balance(miner_w.address, 0)["pending"], 5 * 10**8)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

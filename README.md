@@ -82,7 +82,7 @@ Pools can run DogePoW alongside what they already do; the code here is MIT-licen
   is allowed; ntime may be rolled within 2 hours of the anchor's time.
 - **Deployed tokens too.** For a deployed token, coinb1 is 43 bytes: the 17-byte prefix
   `"dogepow-token" | token_id` followed by the 26-byte WORK coinb1. On the public pool, a miner picks
-  the token with the stratum username `address.TICKER`.
+  the token with the stratum username `address.worker` with password `x,t=TICKER` (Solo) or `pps,t=TICKER` (PPS).
 - **Payout is in the work.** The hash160 in coinb1 is the address the claim pays. A pool that pays
   out by shares puts *its own* address there, claims every solution itself, and then splits the
   WORK to its miners with transfer messages (one transaction can pay many outputs). A pool that
@@ -128,7 +128,7 @@ The bridge turns the Dogecoin chain into stratum jobs. It needs a Dogecoin node 
 
 3. **Point the Bitaxe at it** (AxeOS → Settings): stratum URL = the bridge's address, port 3334,
    user = **your Dogecoin address** (`D…` or `A…`, optionally `.workername`), password `x`. To mine a
-   deployed token instead of WORK, use `address.TICKER` (optionally `address.TICKER.workername`). The
+   deployed token instead of WORK, use `address.worker` with password `x,t=TICKER` (Solo) or `pps,t=TICKER` (PPS) (optionally `address.TICKER.workername`). The
    public pool is `stratum+tcp://pool.dpaymarket.xyz:3334`: password `x` is Solo (no pool fee, you claim
    your own solutions on [DPAYMARKET](https://dpaymarket.xyz/dogepow)), and password `pps` is
    Pay-Per-Share (2% pool fee, paid per accepted share in WORK or the deployed token).

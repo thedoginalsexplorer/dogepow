@@ -137,6 +137,10 @@ class Bridge:
         self.tip_height = None
         self.tip_info: dict | None = None
         self._tok_cache: dict[str, tuple[float, dict | None]] = {}
+        self._tok_cache_max = 512
+        self._block_cache: dict[int, tuple[float, dict]] = {}
+        self._block_cache_max = 256
+        self._ip_counts: dict[str, int] = {}
         self.pps_wake = asyncio.Event()
         self.pps = pps_mod.PpsEngine(
             network=args.network,
@@ -177,6 +181,7 @@ class Bridge:
                     bits = self.bits
                     self.tip_height = b["height"]
                     self.tip_info = {"height": b["height"], "hash": tip, "time": b["time"]}
+                    self._cache_block(b["height"], self.tip_info)
                     if self.ix and b["height"] < self.args.launch:
                         log(f"waiting for the launch: block {self.args.launch:,}, {self.args.launch - b['height']:,} to go; no work handed out before it")
                         await asyncio.sleep(self.args.poll)
@@ -208,18 +213,32 @@ class Bridge:
             b = self.node.call("getblock", tip)
             self.tip_height = b["height"]
             self.tip_info = {"height": b["height"], "hash": tip, "time": b["time"]}
+            self._cache_block(b["height"], self.tip_info)
             return self.tip_info
         except Exception:
             return None
 
+    def _cache_block(self, height: int, info: dict) -> None:
+        self._block_cache[height] = (time.time(), info)
+        if len(self._block_cache) > self._block_cache_max:
+            oldest = next(iter(self._block_cache))
+            self._block_cache.pop(oldest, None)
+
     def get_block_info(self, height: int) -> dict | None:
+        if self.tip_info and int(self.tip_info.get("height", -1)) == height:
+            return self.tip_info
         for j in self.jobs.values():
             if j.height == height:
                 return {"height": j.height, "hash": j.prev_internal[::-1].hex(), "time": j.time}
+        cached = self._block_cache.get(height)
+        if cached and time.time() - cached[0] < 300.0:
+            return cached[1]
         try:
             h = self.node.call("getblockhash", height)
-            b = self.node.call("getblockheader", h)
-            return {"height": height, "hash": h, "time": b["time"]}
+            blk = self.node.call("getblockheader", h)
+            info = {"height": height, "hash": h, "time": blk["time"]}
+            self._cache_block(height, info)
+            return info
         except Exception:
             return None
 
@@ -258,8 +277,17 @@ class Bridge:
         # Fallback to TDE API with 10s cache
         now = time.time()
         cached = self._tok_cache.get(key)
-        if cached and now - cached[0] < 10.0:
-            return cached[1]
+        if cached:
+            ttl = 10.0 if cached[1] is not None else 5.0
+            if now - cached[0] < ttl:
+                return cached[1]
+        if len(self._tok_cache) >= self._tok_cache_max:
+            # Evict expired or oldest entries to bound memory against ticker spam (B10)
+            expired = [k for k, (ts, v) in self._tok_cache.items() if now - ts >= (10.0 if v is not None else 5.0)]
+            for k in expired:
+                self._tok_cache.pop(k, None)
+            while len(self._tok_cache) >= self._tok_cache_max:
+                self._tok_cache.pop(next(iter(self._tok_cache)), None)
         try:
             tde = self.pps.tde
             tok = tde.get(f"/dogepow/token/{key}")
@@ -309,8 +337,13 @@ class Bridge:
             try:
                 async with self.pps._payout_lock:
                     n = await asyncio.to_thread(self.pps.auto_claim_queued_solutions)
+                    confirmed, requeued = await asyncio.to_thread(self.pps.reconcile_broadcast_claims)
                 if n:
                     log(f"PPS auto-claimer broadcast {n} pool claim(s)")
+                if confirmed:
+                    log(f"PPS reconciled {confirmed} confirmed pool claim(s) and credited miner balances")
+                if requeued:
+                    log(f"PPS re-queued {requeued} dropped pool claim(s) for retry")
             except Exception as e:
                 log("PPS auto-claimer check failed:", type(e).__name__, str(e)[:120])
 
@@ -544,6 +577,30 @@ def worker_name(user: str) -> str:
     name = user.split(".", 1)[1] if "." in user else ""
     return re.sub(r"[^A-Za-z0-9_-]", "", name)[:32] or "default"
 
+def parse_stratum_password(pw: str, default_pps: bool = False) -> tuple[bool, str | None]:
+    """Parse explicit Stratum password flags: e.g. 'x', 'pps', 't=CAT', 'x,t=CAT', 'pps,t=CAT'.
+
+    Returns (pps_mode, token_ref_or_None). Never interprets worker names as token tickers (B4).
+    """
+    pps_mode = bool(default_pps)
+    token_ref: str | None = None
+    for raw_tok in re.split(r"[,;]+", (pw or "").strip()):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        low = tok.lower()
+        if low in ("pps", "mode=pps"):
+            pps_mode = True
+        elif low in ("solo", "mode=solo", "x"):
+            if not default_pps:
+                pps_mode = False
+        elif low.startswith("t=") or low.startswith("token="):
+            val = tok.split("=", 1)[1].strip().upper()
+            if val and val not in ("0", "WORK"):
+                token_ref = val
+    return pps_mode, token_ref
+
+
 
 class PoolStats:
     def __init__(self):
@@ -727,10 +784,17 @@ class Client:
         self.send({"id": None, "method": "mining.set_difficulty", "params": [diff]})
 
     async def run(self):
+        ip = self.peer.split(":")[0] if isinstance(self.peer, str) else "unknown"
+        max_per_ip = getattr(self.b.args, "max_clients_per_ip", 32)
         if len(self.b.clients) >= self.b.args.max_clients:
             log("refused a connection: already", len(self.b.clients), "miners (--max-clients)")
             self.w.close()
             return
+        if max_per_ip > 0 and self.b._ip_counts.get(ip, 0) >= max_per_ip:
+            log("refused a connection from", ip, "already", self.b._ip_counts.get(ip, 0), "connections (--max-clients-per-ip)")
+            self.w.close()
+            return
+        self.b._ip_counts[ip] = self.b._ip_counts.get(ip, 0) + 1
         self.b.clients.add(self)
         log("miner connected", self.peer)
         try:
@@ -751,6 +815,11 @@ class Client:
             pass
         finally:
             self.b.clients.discard(self)
+            cnt = self.b._ip_counts.get(ip, 1) - 1
+            if cnt <= 0:
+                self.b._ip_counts.pop(ip, None)
+            else:
+                self.b._ip_counts[ip] = cnt
             if self.stats_addr:
                 self.b.pool.disconnect(self.stats_addr, self.worker)
             log("miner left", self.peer, self.payout[0] if self.payout else "")
@@ -796,21 +865,20 @@ class Client:
                 except ValueError:
                     self.reply(mid, False, [ERR_AUTH, f"username must be a Dogecoin {self.b.args.network} address ({e})", None])
                     return
-            self.pps_mode = self.default_pps or pw == "pps" or pw.startswith("mode=pps") or "mode=pps" in pw.split(",")
+            self.pps_mode, token_ref = parse_stratum_password(str(p[1] if len(p) > 1 else ""), default_pps=self.default_pps)
             self.token_id = 0
             self.ticker = "WORK"
             w_name = worker_name(raw)
-            if len(parts) >= 2 and parts[1]:
-                cand = parts[1].strip().upper()
-                if cand and cand != "WORK":
-                    meta = self.b.get_token_info(cand)
-                    if meta and meta.get("token_id", 0) > 0:
-                        if self.pps_mode and int(meta.get("claim_work", 0) or 0) > 0:
-                            self.reply(mid, False, [ERR_AUTH, f"PPS is not available for {meta['ticker']} (requires claim_work); use password 'x' for Solo mode", None])
-                            return
-                        self.token_id = int(meta["token_id"])
-                        self.ticker = str(meta["ticker"])
-                        w_name = worker_name(".".join([user] + parts[2:])) if len(parts) >= 3 else cand
+            if token_ref:
+                meta = self.b.get_token_info(token_ref)
+                if not meta or meta.get("token_id", 0) <= 0:
+                    self.reply(mid, False, [ERR_AUTH, f"unknown DogePoW token '{token_ref}' (use password 't=TICKER' or 'pps,t=TICKER')", None])
+                    return
+                if self.pps_mode and int(meta.get("claim_work", 0) or 0) > 0:
+                    self.reply(mid, False, [ERR_AUTH, f"PPS is not available for {meta['ticker']} (requires claim_work); use password 'x,t={meta['ticker']}' for Solo mode", None])
+                    return
+                self.token_id = int(meta["token_id"])
+                self.ticker = str(meta["ticker"])
             self.payout = (user, st, h160)
             if self.stats_addr:
                 self.b.pool.disconnect(self.stats_addr, self.worker)
@@ -972,6 +1040,7 @@ async def main():
     ap.add_argument("--min-share-difficulty", type=float, help="vardiff and suggest_difficulty floor (default 1 on mainnet, 0.0001 elsewhere)")
     ap.add_argument("--share-seconds", type=float, default=10, help="vardiff aims for one share this often")
     ap.add_argument("--poll", type=float, default=2)
+    ap.add_argument("--max-clients-per-ip", type=int, default=32, help="max concurrent Stratum connections per IP (B10)")
     ap.add_argument("--max-clients", type=int, default=2000, help="refuse connections beyond this many miners")
     ap.add_argument("--idle-seconds", type=float, default=600, help="drop a connection that sends nothing for this long")
     ap.add_argument("--launch", type=int, help=f"follow the protocol from this launch height (mainnet default {ref.MAINNET_LAUNCH})")

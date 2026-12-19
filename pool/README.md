@@ -1,7 +1,7 @@
 # Hosting the public DogePoW pool
 
 The public pool is `stratum+tcp://pool.dpaymarket.xyz:3334` (also `pool.doginals.store:3334`). It mines
-WORK and every deployed DogePoW token (stratum username `address.TICKER`), in Solo mode (password `x`)
+WORK and every deployed DogePoW token (stratum username `address.worker` with password `x,t=TICKER` (Solo) or `pps,t=TICKER` (PPS)), in Solo mode (password `x`)
 or Pay-Per-Share (password `pps`, 2% pool fee).
 It is the bridge from `../bridge/bridge.py`, running on the same machine as the Dogecoin node, behind a
 small relay server so the node's home IP is never published.

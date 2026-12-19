@@ -16,7 +16,9 @@ import os
 import sqlite3
 import struct
 import subprocess
+import threading
 import time
+from collections import deque
 import uuid
 import urllib.error
 import urllib.parse
@@ -37,6 +39,12 @@ PPS_RESERVATION_TTL_SEC = 90  # 90 seconds for miner to sign & finalize a prepar
 PPS_PREPARE_WINDOW_SEC = 120  # anti-griefing window for repeated prepare_withdraw calls
 PPS_PREPARE_MAX_PER_WINDOW = 3  # max uncompleted prepares per address in window
 PPS_CANCEL_COOLDOWN_SEC = 10  # cooldown after cancelling before re-preparing
+PPS_QUOTE_TTL_SEC = 120  # 120s for non-locking withdraw quote (B9)
+PPS_EN1_LEASE_TTL_SEC = 600  # 10 min server-issued en1 lease (B6)
+PPS_EN1_LEASE_MAX = 10_000
+PPS_SHARE_RPM = int(os.environ.get('DOGEPOW_PPS_SHARE_RPM', '30'))  # per-IP /pps/share rate limit (B5)
+PPS_PREPARE_RPM = int(os.environ.get('DOGEPOW_PPS_PREPARE_RPM', '10'))  # per-IP /pps/withdraw/prepare rate limit (B5)
+PPS_BROADCAST_TIMEOUT_SEC = 600  # re-queue dropped claim tx after 10 min (B7)
 DEFAULT_WALLET_PATH = (
     r"C:\ProgramData\dogepow-pool\pps-wallet.json"
     if os.name == "nt"
@@ -648,14 +656,44 @@ def browser_share_target(full_target: int, reward: int, device: str = "cpu", max
 
 # ---------- SQLite PPS accounting ----------
 
+
+class SlidingWindowRateLimiter:
+    """Thread-safe bounded per-IP sliding-window rate limiter (B5)."""
+    def __init__(self, max_requests: int, window_sec: float = 60.0, max_keys: int = 10_000):
+        self.max_requests = max(1, int(max_requests))
+        self.window_sec = float(window_sec)
+        self.max_keys = max(64, int(max_keys))
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def allow(self, key: str, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else now
+        cutoff = t - self.window_sec
+        with self._lock:
+            dq = self._hits.get(key)
+            if dq is None:
+                if len(self._hits) >= self.max_keys:
+                    self._hits.pop(next(iter(self._hits)), None)
+                dq = deque()
+                self._hits[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_requests:
+                return False
+            dq.append(t)
+            return True
+
+
 class PpsStore:
     def __init__(self, db_path: str):
         self.db_path = db_path
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self.conn = sqlite3.connect(db_path, timeout=30, isolation_level=None, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -739,6 +777,18 @@ class PpsStore:
             CREATE INDEX IF NOT EXISTS idx_pps_res_status ON pps_withdraw_reservations(status, expires_at);
             """
         )
+        # Additive schema migrations for confirmed-claim PPLNS (B2/B3) & broadcast tracking (B7)
+        for stmt in (
+            "ALTER TABLE pps_shares ADD COLUMN share_diff REAL NOT NULL DEFAULT 0",
+            "ALTER TABLE pps_balances ADD COLUMN estimated TEXT NOT NULL DEFAULT '0'",
+            "ALTER TABLE pps_pool_solutions ADD COLUMN reward TEXT NOT NULL DEFAULT '0'",
+            "ALTER TABLE pps_pool_solutions ADD COLUMN distributed INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE pps_pool_solutions ADD COLUMN broadcast_at INTEGER NOT NULL DEFAULT 0",
+        ):
+            try:
+                self.conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
 
     def record_share(
         self,
@@ -764,67 +814,73 @@ class PpsStore:
         If work_hash already exists, returns (False, current_pending, current_earned, current_shares).
         """
         now = int(time.time())
-        cur = self.conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        try:
-            exists = cur.execute("SELECT 1 FROM pps_shares WHERE work_hash = ?", (work_hash,)).fetchone()
-            if exists:
+        share_diff = float(d.DIFF1_TARGET) / float(max(share_target, 1))
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                exists = cur.execute("SELECT 1 FROM pps_shares WHERE work_hash = ?", (work_hash,)).fetchone()
+                if exists:
+                    row = cur.execute(
+                        "SELECT pending, earned, shares, estimated FROM pps_balances WHERE address = ? AND token_id = ?",
+                        (address, token_id),
+                    ).fetchone()
+                    cur.execute("ROLLBACK")
+                    if row:
+                        return False, int(row["pending"]), int(row["earned"]), int(row["shares"])
+                    return False, 0, 0, 0
+
+                cur.execute(
+                    """INSERT INTO pps_shares
+                       (work_hash, address, token_id, ticker, anchor_height, share_target, full_target, reward, credit, is_solution, source, created_at, share_diff)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        work_hash, address, token_id, ticker, anchor_height,
+                        f"{share_target:064x}", f"{full_target:064x}", str(reward), str(credit),
+                        1 if is_solution else 0, source, now, share_diff,
+                    ),
+                )
+                # B2/B3: Shares accrue estimated in-round credit immediately; withdrawable pending & earned
+                # are credited strictly when pool claims confirm on-chain (100% solvent & withholding-resistant).
                 row = cur.execute(
-                    "SELECT pending, earned, shares FROM pps_balances WHERE address = ? AND token_id = ?",
+                    "SELECT earned, paid, pending, shares, estimated FROM pps_balances WHERE address = ? AND token_id = ?",
                     (address, token_id),
                 ).fetchone()
-                cur.execute("ROLLBACK")
                 if row:
-                    return False, int(row["pending"]), int(row["earned"]), int(row["shares"])
-                return False, 0, 0, 0
+                    cur_earned = int(row["earned"])
+                    cur_pending = int(row["pending"])
+                    new_est = int(row["estimated"] or 0) + credit
+                    new_shares = int(row["shares"]) + 1
+                    cur.execute(
+                        """UPDATE pps_balances
+                           SET ticker = ?, divisibility = ?, estimated = ?, shares = ?, updated_at = ?
+                           WHERE address = ? AND token_id = ?""",
+                        (ticker, divisibility, str(new_est), new_shares, now, address, token_id),
+                    )
+                else:
+                    cur_earned = 0
+                    cur_pending = 0
+                    new_est = credit
+                    new_shares = 1
+                    cur.execute(
+                        """INSERT INTO pps_balances
+                           (address, token_id, ticker, divisibility, earned, paid, pending, estimated, shares, updated_at)
+                           VALUES (?, ?, ?, ?, '0', '0', '0', ?, 1, ?)""",
+                        (address, token_id, ticker, divisibility, str(new_est), now),
+                    )
 
-            cur.execute(
-                """INSERT INTO pps_shares
-                   (work_hash, address, token_id, ticker, anchor_height, share_target, full_target, reward, credit, is_solution, source, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    work_hash, address, token_id, ticker, anchor_height,
-                    f"{share_target:064x}", f"{full_target:064x}", str(reward), str(credit),
-                    1 if is_solution else 0, source, now,
-                ),
-            )
-            row = cur.execute(
-                "SELECT earned, paid, pending, shares FROM pps_balances WHERE address = ? AND token_id = ?",
-                (address, token_id),
-            ).fetchone()
-            if row:
-                new_earned = int(row["earned"]) + credit
-                new_pending = int(row["pending"]) + credit
-                new_shares = int(row["shares"]) + 1
-                cur.execute(
-                    """UPDATE pps_balances
-                       SET ticker = ?, divisibility = ?, earned = ?, pending = ?, shares = ?, updated_at = ?
-                       WHERE address = ? AND token_id = ?""",
-                    (ticker, divisibility, str(new_earned), str(new_pending), new_shares, now, address, token_id),
-                )
-            else:
-                new_earned = credit
-                new_pending = credit
-                new_shares = 1
-                cur.execute(
-                    """INSERT INTO pps_balances
-                       (address, token_id, ticker, divisibility, earned, paid, pending, shares, updated_at)
-                       VALUES (?, ?, ?, ?, ?, '0', ?, 1, ?)""",
-                    (address, token_id, ticker, divisibility, str(new_earned), str(new_pending), now),
-                )
-
-            if is_solution and solution_payload is not None:
-                cur.execute(
-                    """INSERT OR IGNORE INTO pps_pool_solutions
-                       (work_hash, token_id, ticker, anchor_height, claim_by_height, payload_json, status, created_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)""",
-                    (work_hash, token_id, ticker, anchor_height, claim_by_height, json.dumps(solution_payload), now, now),
-                )
-            cur.execute("COMMIT")
-            return True, new_pending, new_earned, new_shares
-        except Exception:
-            cur.execute("ROLLBACK")
-            raise
+                if is_solution and solution_payload is not None:
+                    cur.execute(
+                        """INSERT OR IGNORE INTO pps_pool_solutions
+                           (work_hash, token_id, ticker, anchor_height, claim_by_height, payload_json, status, reward, distributed, broadcast_at, created_at, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, 0, ?, ?)""",
+                        (work_hash, token_id, ticker, anchor_height, claim_by_height, json.dumps(solution_payload), str(reward), now, now),
+                    )
+                cur.execute("COMMIT")
+                return True, cur_pending, cur_earned, new_shares
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
 
     def begin_withdrawal(
         self, address: str, token_id: int, min_payout: int, requested_amount: int | None = None
@@ -833,89 +889,92 @@ class PpsStore:
 
         Returns (payout_id, amount, ticker, divisibility) or raises ValueError.
         """
-        now = int(time.time())
-        cur = self.conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        try:
-            row = cur.execute(
-                "SELECT ticker, divisibility, paid, pending FROM pps_balances WHERE address = ? AND token_id = ?",
-                (address, token_id),
-            ).fetchone()
-            if not row:
-                cur.execute("ROLLBACK")
-                raise ValueError("No PPS balance found for this address and token.")
-            pending = int(row["pending"])
-            paid = int(row["paid"])
-            ticker = str(row["ticker"])
-            divisibility = int(row["divisibility"])
-            amount = pending if requested_amount is None else int(requested_amount)
-            if amount <= 0 or amount > pending:
-                cur.execute("ROLLBACK")
-                raise ValueError("Insufficient pending PPS balance.")
-            if amount < min_payout:
-                cur.execute("ROLLBACK")
-                raise ValueError(f"Minimum withdrawal for {ticker} is {min_payout / (10 ** divisibility):g} {ticker}.")
-            # Ensure no concurrent pending payout for the same address+token
-            inflight = cur.execute(
-                "SELECT 1 FROM pps_payouts WHERE address = ? AND token_id = ? AND status = 'pending'",
-                (address, token_id),
-            ).fetchone()
-            if inflight:
-                cur.execute("ROLLBACK")
-                raise ValueError("A withdrawal is already in progress for this address and token.")
-
-            new_pending = pending - amount
-            new_paid = paid + amount
-            cur.execute(
-                "UPDATE pps_balances SET pending = ?, paid = ?, updated_at = ? WHERE address = ? AND token_id = ?",
-                (str(new_pending), str(new_paid), now, address, token_id),
-            )
-            cur.execute(
-                """INSERT INTO pps_payouts (address, token_id, ticker, amount, status, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, 'pending', ?, ?)""",
-                (address, token_id, ticker, str(amount), now, now),
-            )
-            payout_id = int(cur.lastrowid)
-            cur.execute("COMMIT")
-            return payout_id, amount, ticker, divisibility
-        except Exception:
+        with self._lock:
+            now = int(time.time())
+            cur = self.conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
             try:
-                cur.execute("ROLLBACK")
-            except Exception:
-                pass
-            raise
+                row = cur.execute(
+                    "SELECT ticker, divisibility, paid, pending FROM pps_balances WHERE address = ? AND token_id = ?",
+                    (address, token_id),
+                ).fetchone()
+                if not row:
+                    cur.execute("ROLLBACK")
+                    raise ValueError("No PPS balance found for this address and token.")
+                pending = int(row["pending"])
+                paid = int(row["paid"])
+                ticker = str(row["ticker"])
+                divisibility = int(row["divisibility"])
+                amount = pending if requested_amount is None else int(requested_amount)
+                if amount <= 0 or amount > pending:
+                    cur.execute("ROLLBACK")
+                    raise ValueError("Insufficient pending PPS balance.")
+                if amount < min_payout:
+                    cur.execute("ROLLBACK")
+                    raise ValueError(f"Minimum withdrawal for {ticker} is {min_payout / (10 ** divisibility):g} {ticker}.")
+                # Ensure no concurrent pending payout for the same address+token
+                inflight = cur.execute(
+                    "SELECT 1 FROM pps_payouts WHERE address = ? AND token_id = ? AND status = 'pending'",
+                    (address, token_id),
+                ).fetchone()
+                if inflight:
+                    cur.execute("ROLLBACK")
+                    raise ValueError("A withdrawal is already in progress for this address and token.")
 
-    def complete_withdrawal(self, payout_id: int, txid: str) -> None:
-        now = int(time.time())
-        self.conn.execute(
-            "UPDATE pps_payouts SET status = 'sent', txid = ?, updated_at = ? WHERE id = ?",
-            (txid, now, payout_id),
-        )
-
-    def rollback_withdrawal(self, payout_id: int, address: str, token_id: int, amount: int, error: str) -> None:
-        now = int(time.time())
-        cur = self.conn.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        try:
-            row = cur.execute(
-                "SELECT paid, pending FROM pps_balances WHERE address = ? AND token_id = ?",
-                (address, token_id),
-            ).fetchone()
-            if row:
-                new_pending = int(row["pending"]) + amount
-                new_paid = max(0, int(row["paid"]) - amount)
+                new_pending = pending - amount
+                new_paid = paid + amount
                 cur.execute(
                     "UPDATE pps_balances SET pending = ?, paid = ?, updated_at = ? WHERE address = ? AND token_id = ?",
                     (str(new_pending), str(new_paid), now, address, token_id),
                 )
-            cur.execute(
-                "UPDATE pps_payouts SET status = 'failed', error = ?, updated_at = ? WHERE id = ?",
-                (error[:300], now, payout_id),
+                cur.execute(
+                    """INSERT INTO pps_payouts (address, token_id, ticker, amount, status, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, 'pending', ?, ?)""",
+                    (address, token_id, ticker, str(amount), now, now),
+                )
+                payout_id = int(cur.lastrowid)
+                cur.execute("COMMIT")
+                return payout_id, amount, ticker, divisibility
+            except Exception:
+                try:
+                    cur.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def complete_withdrawal(self, payout_id: int, txid: str) -> None:
+        with self._lock:
+            now = int(time.time())
+            self.conn.execute(
+                "UPDATE pps_payouts SET status = 'sent', txid = ?, updated_at = ? WHERE id = ?",
+                (txid, now, payout_id),
             )
-            cur.execute("COMMIT")
-        except Exception:
-            cur.execute("ROLLBACK")
-            raise
+
+    def rollback_withdrawal(self, payout_id: int, address: str, token_id: int, amount: int, error: str) -> None:
+        with self._lock:
+            now = int(time.time())
+            cur = self.conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                row = cur.execute(
+                    "SELECT paid, pending FROM pps_balances WHERE address = ? AND token_id = ?",
+                    (address, token_id),
+                ).fetchone()
+                if row:
+                    new_pending = int(row["pending"]) + amount
+                    new_paid = max(0, int(row["paid"]) - amount)
+                    cur.execute(
+                        "UPDATE pps_balances SET pending = ?, paid = ?, updated_at = ? WHERE address = ? AND token_id = ?",
+                        (str(new_pending), str(new_paid), now, address, token_id),
+                    )
+                cur.execute(
+                    "UPDATE pps_payouts SET status = 'failed', error = ?, updated_at = ? WHERE id = ?",
+                    (error[:300], now, payout_id),
+                )
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
 
 
     def create_reservation(
@@ -932,209 +991,363 @@ class PpsStore:
         meta: dict[str, Any],
         expires_at: int,
     ) -> None:
-        now = int(time.time())
-        self.conn.execute(
-            """INSERT INTO pps_withdraw_reservations
-               (id, payout_id, address, token_id, ticker, divisibility, amount, unsigned_tx_hex, meta_json, status, expires_at, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
-            (res_id, payout_id, address, token_id, ticker, divisibility, str(amount), unsigned_tx_hex, json.dumps(meta), expires_at, now),
-        )
+        with self._lock:
+            now = int(time.time())
+            self.conn.execute(
+                """INSERT INTO pps_withdraw_reservations
+                   (id, payout_id, address, token_id, ticker, divisibility, amount, unsigned_tx_hex, meta_json, status, expires_at, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                (res_id, payout_id, address, token_id, ticker, divisibility, str(amount), unsigned_tx_hex, json.dumps(meta), expires_at, now),
+            )
 
     def get_reservation(self, res_id: str) -> dict[str, Any] | None:
-        r = self.conn.execute(
-            "SELECT * FROM pps_withdraw_reservations WHERE id = ?", (res_id,)
-        ).fetchone()
-        if not r:
-            return None
-        return {
-            "id": str(r["id"]),
-            "payout_id": int(r["payout_id"]),
-            "address": str(r["address"]),
-            "token_id": int(r["token_id"]),
-            "ticker": str(r["ticker"]),
-            "divisibility": int(r["divisibility"]),
-            "amount": int(r["amount"]),
-            "unsigned_tx_hex": str(r["unsigned_tx_hex"]),
-            "meta": json.loads(r["meta_json"]),
-            "status": str(r["status"]),
-            "expires_at": int(r["expires_at"]),
-            "created_at": int(r["created_at"]),
-        }
-
-    def mark_reservation_status(self, res_id: str, status: str) -> None:
-        self.conn.execute(
-            "UPDATE pps_withdraw_reservations SET status = ? WHERE id = ?", (status, res_id)
-        )
-
-    def list_expired_reservations(self, now: int | None = None) -> list[dict[str, Any]]:
-        ts = int(time.time()) if now is None else now
-        rows = self.conn.execute(
-            "SELECT id, payout_id, address, token_id, amount, meta_json FROM pps_withdraw_reservations WHERE status = 'pending' AND expires_at <= ?",
-            (ts,),
-        ).fetchall()
-        return [
-            {
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT * FROM pps_withdraw_reservations WHERE id = ?", (res_id,)
+            ).fetchone()
+            if not r:
+                return None
+            return {
                 "id": str(r["id"]),
                 "payout_id": int(r["payout_id"]),
                 "address": str(r["address"]),
                 "token_id": int(r["token_id"]),
+                "ticker": str(r["ticker"]),
+                "divisibility": int(r["divisibility"]),
                 "amount": int(r["amount"]),
+                "unsigned_tx_hex": str(r["unsigned_tx_hex"]),
                 "meta": json.loads(r["meta_json"]),
+                "status": str(r["status"]),
+                "expires_at": int(r["expires_at"]),
+                "created_at": int(r["created_at"]),
             }
-            for r in rows
-        ]
+
+    def mark_reservation_status(self, res_id: str, status: str) -> None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE pps_withdraw_reservations SET status = ? WHERE id = ?", (status, res_id)
+            )
+
+    def list_expired_reservations(self, now: int | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            ts = int(time.time()) if now is None else now
+            rows = self.conn.execute(
+                "SELECT id, payout_id, address, token_id, amount, meta_json FROM pps_withdraw_reservations WHERE status = 'pending' AND expires_at <= ?",
+                (ts,),
+            ).fetchall()
+            return [
+                {
+                    "id": str(r["id"]),
+                    "payout_id": int(r["payout_id"]),
+                    "address": str(r["address"]),
+                    "token_id": int(r["token_id"]),
+                    "amount": int(r["amount"]),
+                    "meta": json.loads(r["meta_json"]),
+                }
+                for r in rows
+            ]
 
     def list_active_reserved_outpoints(self) -> set[str]:
-        rows = self.conn.execute(
-            "SELECT meta_json FROM pps_withdraw_reservations WHERE status = 'pending'"
-        ).fetchall()
-        out: set[str] = set()
-        for r in rows:
-            m = json.loads(r["meta_json"])
-            for u in m.get("pool_inputs") or []:
-                out.add(f"{u['txid']}:{u['vout']}")
-        return out
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT meta_json FROM pps_withdraw_reservations WHERE status = 'pending'"
+            ).fetchall()
+            out: set[str] = set()
+            for r in rows:
+                m = json.loads(r["meta_json"])
+                for u in m.get("pool_inputs") or []:
+                    out.add(f"{u['txid']}:{u['vout']}")
+            return out
 
     def count_recent_claimed_solutions(self, token_id: int, since_sec: int = 600) -> int:
-        cutoff = int(time.time()) - since_sec
-        return int(
-            self.conn.execute(
-                "SELECT COUNT(*) FROM pps_pool_solutions WHERE token_id = ? AND status = 'claimed' AND updated_at >= ?",
-                (token_id, cutoff),
-            ).fetchone()[0]
-        )
+        with self._lock:
+            cutoff = int(time.time()) - since_sec
+            return int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM pps_pool_solutions WHERE token_id = ? AND status IN ('broadcast', 'claimed') AND updated_at >= ?",
+                    (token_id, cutoff),
+                ).fetchone()[0]
+            )
 
     def miner_summary(self, address: str, token_meta_fn: Callable[[int], dict | None]) -> dict:
-        rows = self.conn.execute(
-            "SELECT token_id, ticker, divisibility, earned, paid, pending, shares, updated_at FROM pps_balances WHERE address = ? ORDER BY token_id ASC",
-            (address,),
-        ).fetchall()
-        balances = []
-        for r in rows:
-            tid = int(r["token_id"])
-            div = int(r["divisibility"])
-            meta = token_meta_fn(tid)
-            per_claim = int(meta.get("per_claim", 0)) if meta else 0
-            mp = min_payout_for_token(tid, div, per_claim)
-            pending = int(r["pending"])
-            balances.append({
-                "tokenId": tid,
-                "ticker": str(r["ticker"]),
-                "divisibility": div,
-                "earned": str(r["earned"]),
-                "paid": str(r["paid"]),
-                "pending": str(pending),
-                "shares": int(r["shares"]),
-                "minPayout": str(mp),
-                "canWithdraw": pending >= mp,
-                "updatedAt": int(r["updated_at"]),
-            })
-        payouts = [
-            {
-                "id": int(p["id"]),
-                "tokenId": int(p["token_id"]),
-                "ticker": str(p["ticker"]),
-                "amount": str(p["amount"]),
-                "status": str(p["status"]),
-                "txid": p["txid"],
-                "error": p["error"],
-                "createdAt": int(p["created_at"]),
-            }
-            for p in self.conn.execute(
-                "SELECT id, token_id, ticker, amount, status, txid, error, created_at FROM pps_payouts WHERE address = ? ORDER BY id DESC LIMIT 20",
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT token_id, ticker, divisibility, earned, paid, pending, estimated, shares, updated_at FROM pps_balances WHERE address = ? ORDER BY token_id ASC",
                 (address,),
             ).fetchall()
-        ]
-        return {"balances": balances, "recentPayouts": payouts}
+            balances = []
+            for r in rows:
+                tid = int(r["token_id"])
+                div = int(r["divisibility"])
+                meta = token_meta_fn(tid)
+                per_claim = int(meta.get("per_claim", 0)) if meta else 0
+                mp = min_payout_for_token(tid, div, per_claim)
+                pending = int(r["pending"])
+                balances.append({
+                    "tokenId": tid,
+                    "ticker": str(r["ticker"]),
+                    "divisibility": div,
+                    "earned": str(r["earned"]),
+                    "paid": str(r["paid"]),
+                    "pending": str(pending),
+                    "estimatedPending": str(int(r["estimated"] or 0)),
+                    "shares": int(r["shares"]),
+                    "minPayout": str(mp),
+                    "canWithdraw": pending >= mp,
+                    "updatedAt": int(r["updated_at"]),
+                })
+            payouts = [
+                {
+                    "id": int(p["id"]),
+                    "tokenId": int(p["token_id"]),
+                    "ticker": str(p["ticker"]),
+                    "amount": str(p["amount"]),
+                    "status": str(p["status"]),
+                    "txid": p["txid"],
+                    "error": p["error"],
+                    "createdAt": int(p["created_at"]),
+                }
+                for p in self.conn.execute(
+                    "SELECT id, token_id, ticker, amount, status, txid, error, created_at FROM pps_payouts WHERE address = ? ORDER BY id DESC LIMIT 20",
+                    (address,),
+                ).fetchall()
+            ]
+            return {"balances": balances, "recentPayouts": payouts}
 
     def list_queued_solutions(self, limit: int = 20) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT id, work_hash, token_id, ticker, anchor_height, claim_by_height, payload_json, status FROM pps_pool_solutions WHERE status = 'queued' ORDER BY anchor_height ASC LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [
-            {
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, work_hash, token_id, ticker, anchor_height, claim_by_height, payload_json, status FROM pps_pool_solutions WHERE status = 'queued' ORDER BY anchor_height ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [
+                {
+                    "id": int(r["id"]),
+                    "work_hash": str(r["work_hash"]),
+                    "token_id": int(r["token_id"]),
+                    "ticker": str(r["ticker"]),
+                    "anchor_height": int(r["anchor_height"]),
+                    "claim_by_height": int(r["claim_by_height"]),
+                    "payload": json.loads(r["payload_json"]),
+                }
+                for r in rows
+            ]
+
+    def get_solution(self, sol_id: int) -> dict | None:
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT id, work_hash, token_id, ticker, anchor_height, claim_by_height, status, claim_txid FROM pps_pool_solutions WHERE id = ?",
+                (sol_id,),
+            ).fetchone()
+            if not r:
+                return None
+            return {
                 "id": int(r["id"]),
                 "work_hash": str(r["work_hash"]),
                 "token_id": int(r["token_id"]),
                 "ticker": str(r["ticker"]),
                 "anchor_height": int(r["anchor_height"]),
                 "claim_by_height": int(r["claim_by_height"]),
-                "payload": json.loads(r["payload_json"]),
+                "status": str(r["status"]),
+                "claim_txid": r["claim_txid"],
             }
-            for r in rows
-        ]
-
-    def get_solution(self, sol_id: int) -> dict | None:
-        r = self.conn.execute(
-            "SELECT id, work_hash, token_id, ticker, anchor_height, claim_by_height, status, claim_txid FROM pps_pool_solutions WHERE id = ?",
-            (sol_id,),
-        ).fetchone()
-        if not r:
-            return None
-        return {
-            "id": int(r["id"]),
-            "work_hash": str(r["work_hash"]),
-            "token_id": int(r["token_id"]),
-            "ticker": str(r["ticker"]),
-            "anchor_height": int(r["anchor_height"]),
-            "claim_by_height": int(r["claim_by_height"]),
-            "status": str(r["status"]),
-            "claim_txid": r["claim_txid"],
-        }
 
     def mark_solution(self, sol_id: int, status: str, claim_txid: str | None = None, error: str | None = None) -> None:
-        now = int(time.time())
-        self.conn.execute(
-            "UPDATE pps_pool_solutions SET status = ?, claim_txid = COALESCE(?, claim_txid), error = ?, updated_at = ? WHERE id = ?",
-            (status, claim_txid, (error or "")[:300] or None, now, sol_id),
-        )
+        with self._lock:
+            now = int(time.time())
+            bcast = now if status == "broadcast" else None
+            self.conn.execute(
+                "UPDATE pps_pool_solutions SET status = ?, claim_txid = COALESCE(?, claim_txid), error = ?, broadcast_at = COALESCE(?, broadcast_at), updated_at = ? WHERE id = ?",
+                (status, claim_txid, (error or "")[:300] or None, bcast, now, sol_id),
+            )
+
+    def get_balance(self, address: str, token_id: int) -> dict | None:
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT token_id, ticker, divisibility, earned, paid, pending, estimated, shares FROM pps_balances WHERE address = ? AND token_id = ?",
+                (address, token_id),
+            ).fetchone()
+            if not r:
+                return None
+            return {
+                "token_id": int(r["token_id"]),
+                "ticker": str(r["ticker"]),
+                "divisibility": int(r["divisibility"]),
+                "earned": int(r["earned"]),
+                "paid": int(r["paid"]),
+                "pending": int(r["pending"]),
+                "estimated": int(r["estimated"] or 0),
+                "shares": int(r["shares"]),
+            }
+
+    def list_broadcast_solutions(self, limit: int = 50) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, work_hash, token_id, ticker, anchor_height, claim_by_height, payload_json, status, claim_txid, reward, distributed, broadcast_at FROM pps_pool_solutions WHERE status = 'broadcast' ORDER BY id ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                out.append({
+                    "id": int(r["id"]),
+                    "work_hash": str(r["work_hash"]),
+                    "token_id": int(r["token_id"]),
+                    "ticker": str(r["ticker"]),
+                    "anchor_height": int(r["anchor_height"]),
+                    "claim_by_height": int(r["claim_by_height"]),
+                    "payload": json.loads(r["payload_json"]),
+                    "status": str(r["status"]),
+                    "claim_txid": r["claim_txid"],
+                    "reward": int(r["reward"] or 0),
+                    "distributed": int(r["distributed"] or 0),
+                    "broadcast_at": int(r["broadcast_at"] or 0),
+                })
+            return out
+
+    def distribute_confirmed_claim(self, sol_id: int, reward: int, fee_bps: int = PPS_FEE_BPS, window_mult: float = 2.0) -> dict[str, int]:
+        """Atomically distribute 98% of a confirmed pool claim across recent difficulty-weighted shares (PPLNS).
+
+        Idempotent: guarded by distributed = 0 on pps_pool_solutions. Guarantees sum(payouts) <= net_reward,
+        so the pool is 100% solvent by construction and immune to block-withholding attacks (B2/B3).
+        """
+        with self._lock:
+            now = int(time.time())
+            cur = self.conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                sol = cur.execute(
+                    "SELECT id, token_id, ticker, reward, distributed FROM pps_pool_solutions WHERE id = ?",
+                    (sol_id,),
+                ).fetchone()
+                if not sol or int(sol["distributed"] or 0) != 0:
+                    cur.execute("ROLLBACK")
+                    return {}
+                tid = int(sol["token_id"])
+                ticker = str(sol["ticker"])
+                actual_reward = int(reward) if int(reward) > 0 else int(sol["reward"] or 0)
+                net_reward = (actual_reward * (10_000 - int(fee_bps))) // 10_000
+                if net_reward <= 0:
+                    cur.execute(
+                        "UPDATE pps_pool_solutions SET status = 'claimed', distributed = 1, reward = ?, updated_at = ? WHERE id = ?",
+                        (str(actual_reward), now, sol_id),
+                    )
+                    cur.execute("COMMIT")
+                    return {}
+
+                rows = cur.execute(
+                    "SELECT address, share_target, full_target, share_diff FROM pps_shares WHERE token_id = ? ORDER BY id DESC LIMIT 20000",
+                    (tid,),
+                ).fetchall()
+                weights: dict[str, int] = {}
+                if rows:
+                    first_ft = int(rows[0]["full_target"], 16)
+                    net_diff = float(d.DIFF1_TARGET) / float(max(first_ft, 1))
+                    cap_diff = max(net_diff * window_mult, 1e-12)
+                    acc_diff = 0.0
+                    for r in rows:
+                        sd = float(r["share_diff"] or 0.0)
+                        if sd <= 0.0:
+                            st_i = int(r["share_target"], 16)
+                            sd = float(d.DIFF1_TARGET) / float(max(st_i, 1))
+                        take = min(sd, max(0.0, cap_diff - acc_diff))
+                        if take <= 0.0:
+                            break
+                        w_int = max(1, int(round(take * 1_000_000_000)))
+                        addr = str(r["address"])
+                        weights[addr] = weights.get(addr, 0) + w_int
+                        acc_diff += take
+                        if acc_diff >= cap_diff:
+                            break
+
+                total_w = sum(weights.values())
+                payouts: dict[str, int] = {}
+                if total_w > 0:
+                    distributed_sum = 0
+                    for addr, w in weights.items():
+                        amt = (net_reward * w) // total_w
+                        if amt > 0:
+                            payouts[addr] = amt
+                            distributed_sum += amt
+                    rem = net_reward - distributed_sum
+                    if rem > 0 and weights:
+                        top_addr = max(weights.items(), key=lambda kv: kv[1])[0]
+                        payouts[top_addr] = payouts.get(top_addr, 0) + rem
+
+                    for addr, amt in payouts.items():
+                        bal = cur.execute(
+                            "SELECT divisibility, earned, pending, estimated FROM pps_balances WHERE address = ? AND token_id = ?",
+                            (addr, tid),
+                        ).fetchone()
+                        if bal:
+                            new_earned = int(bal["earned"]) + amt
+                            new_pending = int(bal["pending"]) + amt
+                            new_est = max(0, int(bal["estimated"] or 0) - amt)
+                            cur.execute(
+                                "UPDATE pps_balances SET earned = ?, pending = ?, estimated = ?, updated_at = ? WHERE address = ? AND token_id = ?",
+                                (str(new_earned), str(new_pending), str(new_est), now, addr, tid),
+                            )
+                        else:
+                            cur.execute(
+                                "INSERT INTO pps_balances (address, token_id, ticker, divisibility, earned, paid, pending, estimated, shares, updated_at) VALUES (?, ?, ?, 8, ?, '0', ?, '0', 0, ?)",
+                                (addr, tid, ticker, str(amt), str(amt), now),
+                            )
+
+                cur.execute(
+                    "UPDATE pps_pool_solutions SET status = 'claimed', distributed = 1, reward = ?, error = NULL, updated_at = ? WHERE id = ?",
+                    (str(actual_reward), now, sol_id),
+                )
+                cur.execute("COMMIT")
+                return payouts
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
 
     def stats(self) -> dict:
-        now = int(time.time())
-        total_shares = int(self.conn.execute("SELECT COUNT(*) FROM pps_shares").fetchone()[0])
-        shares_24h = int(self.conn.execute("SELECT COUNT(*) FROM pps_shares WHERE created_at >= ?", (now - 86400,)).fetchone()[0])
-        active_miners_10m = int(
-            self.conn.execute("SELECT COUNT(DISTINCT address) FROM pps_shares WHERE created_at >= ?", (now - 600,)).fetchone()[0]
-        )
-        # Approximate PPS hashrate over last 10m from accepted share targets: sum(2^256 / (target+1)) / 600
-        recent_targets = self.conn.execute(
-            "SELECT share_target FROM pps_shares WHERE created_at >= ?", (now - 600,)
-        ).fetchall()
-        hashes_10m = 0.0
-        two256 = float(1 << 256)
-        for r in recent_targets:
-            t = int(r["share_target"], 16)
-            if t > 0:
-                hashes_10m += two256 / float(t + 1)
-        pps_hashrate_10m = round(hashes_10m / 600.0)
+        with self._lock:
+            now = int(time.time())
+            total_shares = int(self.conn.execute("SELECT COUNT(*) FROM pps_shares").fetchone()[0])
+            shares_24h = int(self.conn.execute("SELECT COUNT(*) FROM pps_shares WHERE created_at >= ?", (now - 86400,)).fetchone()[0])
+            active_miners_10m = int(
+                self.conn.execute("SELECT COUNT(DISTINCT address) FROM pps_shares WHERE created_at >= ?", (now - 600,)).fetchone()[0]
+            )
+            # Approximate PPS hashrate over last 10m from accepted share targets: sum(2^256 / (target+1)) / 600
+            recent_targets = self.conn.execute(
+                "SELECT share_target FROM pps_shares WHERE created_at >= ?", (now - 600,)
+            ).fetchall()
+            hashes_10m = 0.0
+            two256 = float(1 << 256)
+            for r in recent_targets:
+                t = int(r["share_target"], 16)
+                if t > 0:
+                    hashes_10m += two256 / float(t + 1)
+            pps_hashrate_10m = round(hashes_10m / 600.0)
 
-        sol_counts = {
-            str(r["status"]): int(r["c"])
-            for r in self.conn.execute("SELECT status, COUNT(*) AS c FROM pps_pool_solutions GROUP BY status").fetchall()
-        }
-        bal_rows = self.conn.execute("SELECT token_id, ticker, divisibility, earned, paid, pending FROM pps_balances").fetchall()
-        by_tok: dict[int, dict[str, Any]] = {}
-        for r in bal_rows:
-            tid = int(r["token_id"])
-            acc = by_tok.setdefault(tid, {"tokenId": tid, "ticker": str(r["ticker"]), "divisibility": int(r["divisibility"]), "earned": 0, "paid": 0, "pending": 0})
-            acc["earned"] += int(r["earned"])
-            acc["paid"] += int(r["paid"])
-            acc["pending"] += int(r["pending"])
-        tokens_summary = [
-            {**v, "earned": str(v["earned"]), "paid": str(v["paid"]), "pending": str(v["pending"])}
-            for _, v in sorted(by_tok.items())
-        ]
-        return {
-            "totalShares": total_shares,
-            "shares24h": shares_24h,
-            "activePpsMiners": active_miners_10m,
-            "ppsHashrate10m": pps_hashrate_10m,
-            "queuedSolutions": sol_counts.get("queued", 0),
-            "claimedSolutions": sol_counts.get("claimed", 0),
-            "expiredSolutions": sol_counts.get("expired", 0),
-            "tokens": tokens_summary,
-        }
+            sol_counts = {
+                str(r["status"]): int(r["c"])
+                for r in self.conn.execute("SELECT status, COUNT(*) AS c FROM pps_pool_solutions GROUP BY status").fetchall()
+            }
+            bal_rows = self.conn.execute("SELECT token_id, ticker, divisibility, earned, paid, pending FROM pps_balances").fetchall()
+            by_tok: dict[int, dict[str, Any]] = {}
+            for r in bal_rows:
+                tid = int(r["token_id"])
+                acc = by_tok.setdefault(tid, {"tokenId": tid, "ticker": str(r["ticker"]), "divisibility": int(r["divisibility"]), "earned": 0, "paid": 0, "pending": 0})
+                acc["earned"] += int(r["earned"])
+                acc["paid"] += int(r["paid"])
+                acc["pending"] += int(r["pending"])
+            tokens_summary = [
+                {**v, "earned": str(v["earned"]), "paid": str(v["paid"]), "pending": str(v["pending"])}
+                for _, v in sorted(by_tok.items())
+            ]
+            return {
+                "totalShares": total_shares,
+                "shares24h": shares_24h,
+                "activePpsMiners": active_miners_10m,
+                "ppsHashrate10m": pps_hashrate_10m,
+                "queuedSolutions": sol_counts.get("queued", 0),
+                "claimedSolutions": sol_counts.get("claimed", 0),
+                "expiredSolutions": sol_counts.get("expired", 0),
+                "tokens": tokens_summary,
+            }
 
 
 # ---------- TDE client helper (for pool wallet UTXOs & deployed tokens) ----------
@@ -1181,7 +1394,10 @@ class PpsEngine:
         self._payout_lock = asyncio.Lock()
         self._spent_outpoints: dict[str, float] = {}  # outpoint -> monotonic spend time (prevents mempool double-spend)
         self.withdraw_gas_koinu: int = PPS_WITHDRAW_GAS_KOINU
-        self._claim_preps: dict[str, dict[str, Any]] = {}  # prep_id -> prepared sponsored claim
+        self._claim_preps: dict[str, dict[str, Any]] = {}
+        self._en1_leases: dict[str, tuple[str, int, float]] = {}
+        self._lease_lock = threading.Lock()
+        self._withdraw_quotes: dict[str, dict[str, Any]] = {}  # prep_id -> prepared sponsored claim
         self._prepare_history: dict[str, list[float]] = {}  # address -> recent prepare timestamps
         self._cancel_cooldown: dict[str, float] = {}  # address -> last cancel timestamp
 
@@ -1201,6 +1417,30 @@ class PpsEngine:
                 "claim_work": 0, "minted_out": False,
             }
         return None
+
+    def _issue_en1_lease(self, en1_hex: str, address: str, token_id: int) -> None:
+        now = time.time()
+        with self._lease_lock:
+            if len(self._en1_leases) >= PPS_EN1_LEASE_MAX:
+                expired = [k for k, (_, _, exp) in self._en1_leases.items() if exp <= now]
+                for k in expired:
+                    self._en1_leases.pop(k, None)
+                while len(self._en1_leases) >= PPS_EN1_LEASE_MAX:
+                    self._en1_leases.pop(next(iter(self._en1_leases)), None)
+            self._en1_leases[en1_hex] = (address, int(token_id), now + PPS_EN1_LEASE_TTL_SEC)
+
+    def _verify_en1_lease(self, en1_hex: str, address: str, token_id: int) -> None:
+        now = time.time()
+        with self._lease_lock:
+            lease = self._en1_leases.get(en1_hex)
+            if not lease:
+                raise ValueError("Invalid or unissued en1 — request a fresh job from /pps/job")
+            l_addr, l_tid, exp = lease
+            if exp <= now:
+                self._en1_leases.pop(en1_hex, None)
+                raise ValueError("Expired en1 lease — request a fresh job from /pps/job")
+            if l_addr != address or l_tid != int(token_id):
+                raise ValueError("en1 lease does not match address or tokenId")
 
     def make_browser_job(self, token_ref: int | str, miner_address: str | None = None, device: str = "cpu") -> dict:
         if miner_address:
@@ -1229,7 +1469,11 @@ class PpsEngine:
             reason = f"{meta['ticker']} is minted out"
         elif claim_work > 0:
             reason = f"PPS is only available for pure PoW tokens (claim_work = 0); use Solo mode for {meta['ticker']}"
+        en1_hex = os.urandom(4).hex()
+        if miner_address:
+            self._issue_en1_lease(en1_hex, miner_address, int(meta["token_id"]))
         return {
+            "en1": en1_hex,
             "tokenId": int(meta["token_id"]),
             "ticker": str(meta["ticker"]),
             "divisibility": int(meta.get("divisibility", 8)),
@@ -1272,8 +1516,9 @@ class PpsEngine:
         share_target: int,
         source: str = "browser",
         allow_prelaunch: bool = False,
+        verify_anchor_fn: Callable[[int], dict | None] | None = None,
     ) -> dict:
-        """Cryptographically verify a PPS share hashed to the pool wallet, deduplicate, and credit 98%."""
+        """Cryptographically verify a PPS share hashed to the pool wallet, deduplicate, and record."""
         decode_address(address, self.network)
         meta = self._token_meta(token_id)
         if not meta:
@@ -1282,6 +1527,8 @@ class PpsEngine:
             raise ValueError(f"{meta['ticker']} is minted out")
         if int(meta.get("claim_work", 0) or 0) > 0:
             raise ValueError(f"PPS is only available for pure PoW tokens (claim_work = 0); use Solo mode for {meta['ticker']}")
+        if source == "browser":
+            self._verify_en1_lease(en1.hex(), address, token_id)
         if share_target <= 0 or share_target > ((1 << 256) - 1):
             raise ValueError("Invalid share target")
         tip = self.get_tip() if self.get_tip else None
@@ -1315,6 +1562,17 @@ class PpsEngine:
             raise ValueError(f"Stale or invalid bits (expected {expected_bits:08x}, got {bits:08x})")
         if h > share_target and h > full_target:
             raise ValueError("Share does not meet share difficulty target")
+
+        # B5: Only verify anchor block via node/cache AFTER PoW passes (pure CPU first!)
+        if verify_anchor_fn is not None:
+            blk = verify_anchor_fn(anchor_height)
+            if not blk:
+                raise ValueError("Could not verify anchor block on chain")
+            if str(blk["hash"]).lower() != anchor_hash.lower():
+                raise ValueError("Anchor hash does not match chain")
+            blk_time = int(blk["time"])
+            if not (blk_time <= ntime <= blk_time + 7200):
+                raise ValueError("Share timestamp outside anchor time window")
 
         reward = int(meta["reward"])
         credit = compute_pps_credit(reward, full_target, share_target, self.fee_bps)
@@ -1368,6 +1626,7 @@ class PpsEngine:
             "divisibility": int(meta.get("divisibility", 8)),
             "credit": str(credit),
             "pendingBalance": str(pending),
+            "estimatedPending": str((self.store.get_balance(address, token_id) or {}).get("estimated", 0)),
             "totalEarned": str(earned),
             "shares": shares,
             "hitBlock": is_solution,
@@ -1508,7 +1767,7 @@ class PpsEngine:
             raw_tx = self.wallet.sign_tx(inputs, outputs)
             try:
                 txid = self.node_call("sendrawtransaction", raw_tx.hex())
-                self.store.mark_solution(sol["id"], "claimed", claim_txid=txid)
+                self.store.mark_solution(sol["id"], "broadcast", claim_txid=txid)
                 self._mark_spent(selected)
                 for u in selected:
                     plain.remove(u)
@@ -1517,6 +1776,50 @@ class PpsEngine:
                 self.store.mark_solution(sol["id"], "queued", error=str(ex)[:200])
                 break
         return claimed
+
+
+    def reconcile_broadcast_claims(self) -> tuple[int, int]:
+        """Check broadcast pool claim txs on-chain: distribute confirmed rewards (B2/B3) and re-queue dropped txs (B7)."""
+        if not self.node_call:
+            return 0, 0
+        bcast = self.store.list_broadcast_solutions(limit=50)
+        if not bcast:
+            return 0, 0
+        tip = self.get_tip() if self.get_tip else None
+        tip_height = int(tip["height"]) if tip else 0
+        now = int(time.time())
+        confirmed_cnt = 0
+        requeued_cnt = 0
+        for sol in bcast:
+            txid = sol.get("claim_txid")
+            if not txid:
+                continue
+            try:
+                tx_info = self.node_call("getrawtransaction", txid, True)
+                confs = int(tx_info.get("confirmations", 0)) if isinstance(tx_info, dict) else 0
+                if confs >= 1:
+                    self.store.distribute_confirmed_claim(sol["id"], sol["reward"], self.fee_bps)
+                    confirmed_cnt += 1
+            except Exception:
+                if sol["broadcast_at"] and (now - sol["broadcast_at"]) >= PPS_BROADCAST_TIMEOUT_SEC:
+                    if tip_height and tip_height >= sol["claim_by_height"]:
+                        self.store.mark_solution(sol["id"], "expired", error="Broadcast claim dropped and anchor window expired")
+                    else:
+                        self.store.mark_solution(sol["id"], "queued", error="Broadcast claim dropped from mempool — re-queued")
+                        requeued_cnt += 1
+        return confirmed_cnt, requeued_cnt
+
+    def _tx_exists_in_mempool_or_chain(self, txid: str) -> bool:
+        if not self.node_call:
+            return False
+        for method in ("getmempoolentry", "getrawtransaction"):
+            try:
+                res = self.node_call(method, txid)
+                if res:
+                    return True
+            except Exception:
+                pass
+        return False
 
     def _address_plain_utxos(self, address: str) -> list[dict]:
         """Return plain spendable DOGE UTXOs for any address, failing closed on asset lookup errors."""
@@ -1580,22 +1883,24 @@ class PpsEngine:
             self._claim_preps.pop(k, None)
         return len(expired)
 
+    def _prune_withdraw_quotes(self) -> None:
+        now = int(time.time())
+        expired = [k for k, v in self._withdraw_quotes.items() if v["expires_at"] <= now]
+        for k in expired:
+            self._withdraw_quotes.pop(k, None)
+
     async def prepare_withdraw(
         self,
         address: str,
         token_id: int,
         requested_amount: int | None = None,
     ) -> dict:
-        """Prepare a zero-operator-cost 2-party PSBT withdrawal funded by the miner's wallet.
+        """Prepare a non-locking zero-operator-cost 2-party PSBT withdrawal quote (B9).
 
-        Pool provides only the token/WORK UTXO(s). Miner provides plain DOGE UTXO(s) covering
-        their own output dust, dynamic network fee, and a self-sustaining pool claim-gas output
-        (default 0.03 DOGE, kept separate from asset change so it is pure plain DOGE).
-        Pool does NOT sign until finalize_withdraw verifies the miner's SIGHASH_ALL signature.
+        Does NOT lock or deduct the miner's balance or pool UTXOs; atomic deduction happens ONLY in
+        finalize_withdraw after the miner submits valid ECDSA signatures proving control of their UTXOs.
         """
         st, h160 = decode_address(address, self.network)
-        if st != d.SCRIPT_P2PKH:
-            raise ValueError("PPS miner-funded withdrawals require a standard P2PKH Dogecoin address")
         meta = self._token_meta(token_id)
         div = int(meta.get("divisibility", 8)) if meta else 8
         per_claim = int(meta.get("per_claim", 0)) if meta else 0
@@ -1603,161 +1908,156 @@ class PpsEngine:
 
         async with self._payout_lock:
             self.cleanup_expired_reservations()
-            now_m = time.monotonic()
-            hist = [t for t in self._prepare_history.get(address, []) if now_m - t < PPS_PREPARE_WINDOW_SEC]
-            self._prepare_history[address] = hist
-            if len(hist) >= PPS_PREPARE_MAX_PER_WINDOW:
-                raise RuntimeError("Too many withdrawal attempts in a short time — please wait a minute and try again.")
-            payout_id, amount, ticker, divisibility = self.store.begin_withdrawal(
-                address, token_id, min_payout, requested_amount
-            )
-            try:
-                if not self.node_call:
-                    raise RuntimeError("Dogecoin node RPC is not connected for building payouts.")
-                _, by_tok = await asyncio.to_thread(self._pool_utxos)
-                tok_utxos = by_tok.get(token_id, [])
-                sel_tok: list[dict] = []
-                tok_in = 0
-                tok_sats = 0
-                for u in tok_utxos:
-                    sel_tok.append(u)
-                    tok_in += u["amount"]
-                    tok_sats += u["satoshis"]
-                    if tok_in >= amount:
-                        break
-                if tok_in < amount:
-                    pending_claims = self.list_pending_claims(token_id=token_id)
-                    if pending_claims["count"] > 0:
-                        raise RuntimeError(
-                            f"Pool has {pending_claims['count']} pending unclaimed {ticker} block(s). "
-                            "Click 'Broadcast Pending Block' (~0.02 DOGE) to unlock them on-chain, then withdraw once confirmed."
-                        )
-                    if self.store.count_recent_claimed_solutions(token_id) > 0:
-                        raise RuntimeError(
-                            f"Pool's recent {ticker} block claim is confirming (~1 min) — try withdrawing again shortly."
-                        )
+            self._prune_withdraw_quotes()
+            bal = self.store.get_balance(address, token_id)
+            if not bal or bal["pending"] < min_payout:
+                raise ValueError(f"Confirmed withdrawable balance is below minimum payout ({min_payout})")
+            amount = int(requested_amount) if requested_amount is not None else bal["pending"]
+            if amount < min_payout or amount > bal["pending"]:
+                raise ValueError(f"Requested amount must be between {min_payout} and {bal['pending']}")
+            ticker = bal["ticker"]
+            divisibility = bal["divisibility"]
+
+            if not self.node_call:
+                raise RuntimeError("Dogecoin node RPC is not connected for building payouts.")
+            _, by_tok = await asyncio.to_thread(self._pool_utxos)
+            tok_utxos = by_tok.get(token_id, [])
+            sel_tok: list[dict] = []
+            tok_in = 0
+            tok_sats = 0
+            for u in tok_utxos:
+                sel_tok.append(u)
+                tok_in += u["amount"]
+                tok_sats += u["satoshis"]
+                if tok_in >= amount:
+                    break
+            if tok_in < amount:
+                pending_claims = self.list_pending_claims(token_id=token_id)
+                if pending_claims["count"] > 0:
                     raise RuntimeError(
-                        f"Pool hot wallet does not have enough confirmed {ticker} yet — please try again shortly."
+                        f"Pool has {pending_claims['count']} pending unclaimed {ticker} block(s). "
+                        "Click 'Broadcast Pending Block' (~0.02 DOGE) to unlock them on-chain, then withdraw once confirmed."
                     )
+                if self.store.count_recent_claimed_solutions(token_id) > 0:
+                    raise RuntimeError(
+                        f"Pool's recent {ticker} block claim is confirming (~1 min) — try withdrawing again shortly."
+                    )
+                raise RuntimeError(
+                    f"Pool hot wallet does not have enough confirmed {ticker} yet — please try again shortly."
+                )
 
-                need_pool_change_out = (tok_in > amount) or any(u.get("has_other_token") for u in sel_tok)
-                sections = [
-                    edict_section(1, amount) if token_id == 0 else d.token_edict_section(token_id, 1, amount)
-                ]
-                if need_pool_change_out:
-                    sections.append(pointer_section(2))
-                op_ret = d.op_return(*sections)
+            need_pool_change_out = (tok_in > amount) or any(u.get("has_other_token") for u in sel_tok)
+            sections = [
+                edict_section(1, amount) if token_id == 0 else d.token_edict_section(token_id, 1, amount)
+            ]
+            if need_pool_change_out:
+                sections.append(pointer_section(2))
+            op_ret = d.op_return(*sections)
 
-                gas_koinu = max(0, int(self.withdraw_gas_koinu))
-                pool_change_sats = DUST_KOINU if need_pool_change_out else 0
-                pool_surplus = max(0, tok_sats - pool_change_sats)
-                pool_gas_sats = gas_koinu + pool_surplus
-                # Ensure pool_gas_sats is either 0 or >= DUST_KOINU so Dogecoin never rejects a dust output
-                if 0 < pool_gas_sats < DUST_KOINU:
-                    pool_gas_sats = DUST_KOINU
-                pool_deficit = max(0, pool_change_sats - tok_sats)
+            gas_koinu = max(0, int(self.withdraw_gas_koinu))
+            pool_change_sats = DUST_KOINU if need_pool_change_out else 0
+            pool_surplus = max(0, tok_sats - pool_change_sats)
+            pool_gas_sats = gas_koinu + pool_surplus
+            if 0 < pool_gas_sats < DUST_KOINU:
+                pool_gas_sats = DUST_KOINU
+            pool_deficit = max(0, pool_change_sats - tok_sats)
 
-                miner_plain = await asyncio.to_thread(self._address_plain_utxos, address)
-                base_out_cnt = 2 + (1 if need_pool_change_out else 0) + (1 if pool_gas_sats > 0 else 0)
-                sel_miner: list[dict] = []
-                miner_in = 0
-                fee = self._estimate_fee(len(sel_tok) + 1, base_out_cnt + 1, len(op_ret))
+            miner_plain = await asyncio.to_thread(self._address_plain_utxos, address)
+            base_out_cnt = 2 + (1 if need_pool_change_out else 0) + (1 if pool_gas_sats > 0 else 0)
+            sel_miner: list[dict] = []
+            miner_in = 0
+            fee = self._estimate_fee(len(sel_tok) + 1, base_out_cnt + 1, len(op_ret))
+            need_miner_sats = DUST_KOINU + (pool_gas_sats - pool_surplus) + pool_deficit + fee
+            for u in miner_plain:
+                sel_miner.append(u)
+                miner_in += u["satoshis"]
+                fee = self._estimate_fee(len(sel_tok) + len(sel_miner), base_out_cnt + 1, len(op_ret))
                 need_miner_sats = DUST_KOINU + (pool_gas_sats - pool_surplus) + pool_deficit + fee
-                for u in miner_plain:
-                    sel_miner.append(u)
-                    miner_in += u["satoshis"]
-                    fee = self._estimate_fee(len(sel_tok) + len(sel_miner), base_out_cnt + 1, len(op_ret))
-                    need_miner_sats = DUST_KOINU + (pool_gas_sats - pool_surplus) + pool_deficit + fee
-                    if miner_in >= need_miner_sats:
-                        break
-                if miner_in < need_miner_sats:
-                    raise RuntimeError(
-                        f"Your wallet needs at least {need_miner_sats / 1e8:.4f} spendable DOGE to cover the network fee and pool claim-gas contribution."
-                    )
+                if miner_in >= need_miner_sats:
+                    break
+            if miner_in < need_miner_sats:
+                raise RuntimeError(
+                    f"Your wallet needs at least {need_miner_sats / 1e8:.4f} spendable DOGE to cover the network fee and pool claim-gas contribution."
+                )
 
-                pool_spk = self.wallet.script_pubkey()
-                dest_spk = payout_script(st, h160)
-                outputs: list[tuple[int, bytes]] = [(0, op_ret), (DUST_KOINU, dest_spk)]
-                if need_pool_change_out:
-                    outputs.append((pool_change_sats, pool_spk))
-                if pool_gas_sats > 0:
-                    outputs.append((pool_gas_sats, pool_spk))
+            pool_spk = self.wallet.script_pubkey()
+            dest_spk = payout_script(st, h160)
+            outputs: list[tuple[int, bytes]] = [(0, op_ret), (DUST_KOINU, dest_spk)]
+            if need_pool_change_out:
+                outputs.append((pool_change_sats, pool_spk))
+            if pool_gas_sats > 0:
+                outputs.append((pool_gas_sats, pool_spk))
 
-                total_in = tok_sats + miner_in
-                total_non_change = sum(v for v, _ in outputs)
-                # Recalculate exact fee for final output count (with or without miner change)
-                fee_with_change = self._estimate_fee(len(sel_tok) + len(sel_miner), len(outputs) + 1, len(op_ret))
-                miner_change = total_in - total_non_change - fee_with_change
-                if miner_change >= DUST_KOINU:
-                    outputs.append((miner_change, dest_spk))
-                    final_fee = fee_with_change
-                else:
-                    final_fee = total_in - total_non_change
+            total_in = tok_sats + miner_in
+            total_non_change = sum(v for v, _ in outputs)
+            fee_with_change = self._estimate_fee(len(sel_tok) + len(sel_miner), len(outputs) + 1, len(op_ret))
+            miner_change = total_in - total_non_change - fee_with_change
+            if miner_change >= DUST_KOINU:
+                outputs.append((miner_change, dest_spk))
+                final_fee = fee_with_change
+            else:
+                final_fee = total_in - total_non_change
 
-                all_utxos = sel_tok + sel_miner
-                tx_inputs = [(u["txid"], u["vout"]) for u in all_utxos]
-                unsigned_tx = build_unsigned_tx(tx_inputs, outputs)
-                prev_txs = [await asyncio.to_thread(self._get_prev_tx_bytes, u["txid"]) for u in all_utxos]
-                psbt_bytes = build_psbt(unsigned_tx, prev_txs, [1] * len(all_utxos))
+            all_utxos = sel_tok + sel_miner
+            tx_inputs = [(u["txid"], u["vout"]) for u in all_utxos]
+            unsigned_tx = build_unsigned_tx(tx_inputs, outputs)
+            prev_txs = [await asyncio.to_thread(self._get_prev_tx_bytes, u["txid"]) for u in all_utxos]
+            psbt_bytes = build_psbt(unsigned_tx, prev_txs, [1] * len(all_utxos))
 
-                res_id = uuid.uuid4().hex
-                expires_at = int(time.time()) + PPS_RESERVATION_TTL_SEC
-                meta_blob = {
+            res_id = uuid.uuid4().hex
+            expires_at = int(time.time()) + PPS_QUOTE_TTL_SEC
+            addr_quotes = [k for k, v in self._withdraw_quotes.items() if v["address"] == address]
+            while len(addr_quotes) >= 5:
+                self._withdraw_quotes.pop(addr_quotes.pop(0), None)
+            while len(self._withdraw_quotes) >= 500:
+                self._withdraw_quotes.pop(next(iter(self._withdraw_quotes)), None)
+            self._withdraw_quotes[res_id] = {
+                "id": res_id,
+                "address": address,
+                "token_id": token_id,
+                "ticker": ticker,
+                "divisibility": divisibility,
+                "min_payout": min_payout,
+                "amount": amount,
+                "unsigned_tx_hex": unsigned_tx.hex(),
+                "meta": {
                     "pool_inputs": [{"txid": u["txid"], "vout": u["vout"], "satoshis": u["satoshis"]} for u in sel_tok],
                     "miner_inputs": [{"txid": u["txid"], "vout": u["vout"], "satoshis": u["satoshis"]} for u in sel_miner],
                     "outputs": [[val, spk.hex()] for val, spk in outputs],
                     "miner_h160": h160.hex(),
                     "miner_spk": dest_spk.hex(),
-                }
-                self._prepare_history.setdefault(address, []).append(time.monotonic())
-                self.store.create_reservation(
-                    res_id=res_id,
-                    payout_id=payout_id,
-                    address=address,
-                    token_id=token_id,
-                    ticker=ticker,
-                    divisibility=divisibility,
-                    amount=amount,
-                    unsigned_tx_hex=unsigned_tx.hex(),
-                    meta=meta_blob,
-                    expires_at=expires_at,
-                )
-                return {
-                    "ok": True,
-                    "reservationId": res_id,
-                    "payoutId": payout_id,
-                    "address": address,
-                    "tokenId": token_id,
-                    "ticker": ticker,
-                    "amount": str(amount),
-                    "divisibility": divisibility,
-                    "psbtHex": psbt_bytes.hex(),
-                    "inputsToSign": [{"index": len(sel_tok) + i, "sighashType": 1} for i in range(len(sel_miner))],
-                    "feeKoinu": final_fee,
-                    "poolGasKoinu": gas_koinu,
-                    "expiresAt": expires_at,
-                }
-            except Exception as ex:
-                self.store.rollback_withdrawal(payout_id, address, token_id, amount, str(ex))
-                raise
+                },
+                "expires_at": expires_at,
+            }
+            return {
+                "ok": True,
+                "reservationId": res_id,
+                "prepareId": res_id,
+                "address": address,
+                "tokenId": token_id,
+                "ticker": ticker,
+                "amount": str(amount),
+                "divisibility": divisibility,
+                "psbtHex": psbt_bytes.hex(),
+                "inputsToSign": [{"index": len(sel_tok) + i, "sighashType": 1} for i in range(len(sel_miner))],
+                "feeKoinu": final_fee,
+                "poolGasKoinu": gas_koinu,
+                "expiresAt": expires_at,
+            }
 
     async def finalize_withdraw(self, reservation_id: str, signed_psbt_hex: str) -> dict:
-        """Verify miner-signed PSBT byte-for-byte, co-sign pool input(s) with SIGHASH_ALL, and broadcast."""
+        """Verify miner-signed PSBT byte-for-byte & signatures FIRST (B9), then atomically deduct balance, co-sign, and broadcast (B7)."""
         if not reservation_id or not signed_psbt_hex:
             raise ValueError("reservationId and psbtHex are required")
         async with self._payout_lock:
             self.cleanup_expired_reservations()
-            res = self.store.get_reservation(reservation_id)
-            if not res:
-                raise ValueError("Withdrawal reservation not found")
-            if res["status"] != "pending":
-                raise RuntimeError(f"Withdrawal reservation is already {res['status']}")
-            if int(time.time()) > res["expires_at"]:
-                self.store.rollback_withdrawal(
-                    res["payout_id"], res["address"], res["token_id"], res["amount"], "Withdrawal signing window expired"
-                )
-                self.store.mark_reservation_status(reservation_id, "expired")
-                raise RuntimeError("Withdrawal reservation expired — please start the withdrawal again.")
+            self._prune_withdraw_quotes()
+            quote = self._withdraw_quotes.get(reservation_id)
+            if not quote:
+                raise ValueError("Withdrawal quote not found or expired — please start the withdrawal again.")
+            if int(time.time()) > quote["expires_at"]:
+                self._withdraw_quotes.pop(reservation_id, None)
+                raise RuntimeError("Withdrawal quote expired — please start the withdrawal again.")
 
             try:
                 psbt_bytes = _decode_psbt_str(signed_psbt_hex)
@@ -1765,10 +2065,10 @@ class PpsEngine:
             except Exception as ex:
                 raise ValueError(f"Invalid signed PSBT: {ex}") from ex
 
-            if parsed_unsigned.hex() != res["unsigned_tx_hex"]:
+            if parsed_unsigned.hex() != quote["unsigned_tx_hex"]:
                 raise ValueError("Signed PSBT transaction does not match prepared withdrawal — refusing to co-sign")
 
-            meta = res["meta"]
+            meta = quote["meta"]
             pool_inputs = meta["pool_inputs"]
             miner_inputs = meta["miner_inputs"]
             outputs: list[tuple[int, bytes]] = [(int(v), bytes.fromhex(s)) for v, s in meta["outputs"]]
@@ -1784,7 +2084,6 @@ class PpsEngine:
                 raise ValueError("PSBT input count mismatch")
 
             script_sigs: list[bytes] = [b""] * len(all_inputs_with_spk)
-            # 1. Verify every miner input signature (SIGHASH_ALL)
             for m_idx in range(len(miner_inputs)):
                 idx = len(pool_inputs) + m_idx
                 sig, pub = extract_p2pkh_sig(input_maps[idx], miner_h160)
@@ -1793,51 +2092,57 @@ class PpsEngine:
                     raise ValueError(f"Invalid miner ECDSA signature on input {idx}")
                 script_sigs[idx] = _push_data(sig) + _push_data(pub)
 
-            # 2. Co-sign every pool input with SIGHASH_ALL
+            self._prune_spent()
+            for u in pool_inputs:
+                if f"{u['txid']}:{u['vout']}" in self._spent_outpoints:
+                    self._withdraw_quotes.pop(reservation_id, None)
+                    raise RuntimeError("Pool UTXO was just used by another withdrawal — please retry.")
+
+            payout_id, amount, ticker, divisibility = self.store.begin_withdrawal(
+                quote["address"], quote["token_id"], quote["min_payout"], quote["amount"]
+            )
+
             for p_idx in range(len(pool_inputs)):
                 sh = legacy_sighash_all(all_inputs_with_spk, outputs, p_idx)
-                psig = sign_ecdsa_der(self.wallet._priv_int, sh) + b"\x01"
+                psig = sign_ecdsa_der(self.wallet._priv_int, sh) + b""
                 script_sigs[p_idx] = _push_data(psig) + _push_data(self.wallet.pubkey)
 
             raw_tx = assemble_signed_tx(
                 [(t, v) for t, v, _ in all_inputs_with_spk], script_sigs, outputs
             )
+            expected_txid = d.sha256d(raw_tx)[::-1].hex()
             try:
                 txid = await asyncio.to_thread(self.node_call, "sendrawtransaction", raw_tx.hex())
             except Exception as ex:
-                self.store.rollback_withdrawal(
-                    res["payout_id"], res["address"], res["token_id"], res["amount"], f"Broadcast failed: {ex}"
-                )
-                self.store.mark_reservation_status(reservation_id, "failed")
-                raise RuntimeError(f"Broadcast failed: {ex}") from ex
+                if await asyncio.to_thread(self._tx_exists_in_mempool_or_chain, expected_txid):
+                    txid = expected_txid
+                else:
+                    self.store.rollback_withdrawal(
+                        payout_id, quote["address"], quote["token_id"], amount, f"Broadcast failed: {ex}"
+                    )
+                    raise RuntimeError(f"Broadcast failed: {ex}") from ex
 
+            self._withdraw_quotes.pop(reservation_id, None)
             self._mark_spent(pool_inputs + miner_inputs)
-            self.store.complete_withdrawal(res["payout_id"], txid)
-            self.store.mark_reservation_status(reservation_id, "completed")
-            self._prepare_history.pop(res["address"], None)
-            self._cancel_cooldown.pop(res["address"], None)
+            self.store.complete_withdrawal(payout_id, txid)
             return {
                 "ok": True,
-                "payoutId": res["payout_id"],
+                "payoutId": payout_id,
                 "txid": txid,
-                "address": res["address"],
-                "tokenId": res["token_id"],
-                "ticker": res["ticker"],
-                "amount": str(res["amount"]),
-                "divisibility": res["divisibility"],
+                "address": quote["address"],
+                "tokenId": quote["token_id"],
+                "ticker": ticker,
+                "amount": str(amount),
+                "divisibility": divisibility,
             }
 
     async def cancel_withdraw(self, reservation_id: str, address: str) -> dict:
         async with self._payout_lock:
-            self.cleanup_expired_reservations()
-            res = self.store.get_reservation(reservation_id)
-            if not res or res["address"] != address or res["status"] != "pending":
+            self._prune_withdraw_quotes()
+            q = self._withdraw_quotes.get(reservation_id)
+            if not q or q["address"] != address:
                 return {"ok": True, "cancelled": False}
-            self.store.rollback_withdrawal(
-                res["payout_id"], res["address"], res["token_id"], res["amount"], "Cancelled by user"
-            )
-            self.store.mark_reservation_status(reservation_id, "cancelled")
-            self._cancel_cooldown[address] = time.monotonic()
+            self._withdraw_quotes.pop(reservation_id, None)
             return {"ok": True, "cancelled": True}
 
     def list_pending_claims(self, token_id: int | None = None) -> dict:
@@ -1984,7 +2289,7 @@ class PpsEngine:
             raw_tx = assemble_signed_tx([(t, v) for t, v, _ in all_inputs], script_sigs, outputs)
             txid = await asyncio.to_thread(self.node_call, "sendrawtransaction", raw_tx.hex())
             self._mark_spent(sel)
-            self.store.mark_solution(prep["solution_id"], "claimed", claim_txid=txid)
+            self.store.mark_solution(prep["solution_id"], "broadcast", claim_txid=txid)
             self._claim_preps.pop(prep_id, None)
             return {
                 "ok": True,
@@ -2003,6 +2308,7 @@ class PpsEngine:
         return {
             "enabled": True,
             "zeroOperatorCost": True,
+            "payoutModel": "confirmed-pplns",
             "feePercent": self.fee_bps / 100.0,
             "feeBps": self.fee_bps,
             "withdrawGasKoinu": self.withdraw_gas_koinu,
@@ -2077,6 +2383,16 @@ async def start_pps_http_server(
     get_block_info: Callable[[int], dict | None] | None = None,
     on_solution_found: Callable[[], None] | None = None,
 ) -> asyncio.AbstractServer:
+    share_limiter = SlidingWindowRateLimiter(PPS_SHARE_RPM, 60.0)
+    prepare_limiter = SlidingWindowRateLimiter(PPS_PREPARE_RPM, 60.0)
+
+    def _client_ip(headers: dict[str, str], writer: asyncio.StreamWriter) -> str:
+        xff = headers.get("x-forwarded-for", "").split(",")[0].strip()
+        if xff:
+            return xff
+        peer = writer.get_extra_info("peername")
+        return str(peer[0]) if isinstance(peer, (tuple, list)) and peer else "unknown"
+
     async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
             req = await _read_http_request(reader)
@@ -2084,7 +2400,8 @@ async def start_pps_http_server(
                 writer.write(_http_response(400, "Bad Request", {"error": "Malformed HTTP request"}))
                 await writer.drain()
                 return
-            method, target, _, body = req
+            method, target, headers, body = req
+            client_ip = _client_ip(headers, writer)
             parsed = urllib.parse.urlsplit(target)
             path = parsed.path.rstrip("/") or "/"
             qs = urllib.parse.parse_qs(parsed.query)
@@ -2104,6 +2421,10 @@ async def start_pps_http_server(
                 except Exception as e:
                     writer.write(_http_response(503, "Service Unavailable", {"error": str(e)}))
             elif method == "POST" and path == "/pps/share":
+                if not share_limiter.allow(client_ip):
+                    writer.write(_http_response(429, "Too Many Requests", {"accepted": False, "error": "Rate limit exceeded on /pps/share — slow down"}))
+                    await writer.drain()
+                    return
                 try:
                     data = json.loads(body.decode("utf-8"))
                     addr = str(data["address"]).strip()
@@ -2117,22 +2438,14 @@ async def start_pps_http_server(
                     nonce = int(data["nonce"])
                     bits = int(data["bits"], 16) if isinstance(data["bits"], str) else int(data["bits"])
                     dev_q = str(data.get("device") or "cpu").lower()
-                    # Verify anchor block hash & time from chain (fail closed when node lookup is configured)
-                    if get_block_info is not None:
-                        blk = get_block_info(anchor_height)
-                        if not blk:
-                            raise ValueError("Could not verify anchor block on chain")
-                        if str(blk["hash"]).lower() != anchor_hash:
-                            raise ValueError("Anchor hash does not match chain")
-                        anchor_time = int(blk["time"])
-                    else:
-                        anchor_time = int(data.get("anchorTime", ntime))
+                    anchor_time = int(data.get("anchorTime", ntime))
                     meta = engine._token_meta(token_id)
                     if not meta:
                         raise ValueError(f"Unknown token_id {token_id}")
                     max_target = ref.PARAMS.get(engine.network, ref.PARAMS["mainnet"])["max_target"]
                     share_target = browser_share_target(int(meta["full_target"]), int(meta["reward"]), device=dev_q, max_target=max_target)
-                    res = engine.verify_and_record_share(
+                    res = await asyncio.to_thread(
+                        engine.verify_and_record_share,
                         address=addr,
                         token_id=token_id,
                         anchor_height=anchor_height,
@@ -2146,6 +2459,7 @@ async def start_pps_http_server(
                         bits=bits,
                         share_target=share_target,
                         source="browser",
+                        verify_anchor_fn=get_block_info,
                     )
                     if res.get("hitBlock") and on_solution_found is not None:
                         on_solution_found()
@@ -2161,6 +2475,10 @@ async def start_pps_http_server(
                 except ValueError as e:
                     writer.write(_http_response(400, "Bad Request", {"error": str(e)}))
             elif method == "POST" and path == "/pps/withdraw/prepare":
+                if not prepare_limiter.allow(client_ip):
+                    writer.write(_http_response(429, "Too Many Requests", {"ok": False, "error": "Rate limit exceeded on /pps/withdraw/prepare — wait a minute"}))
+                    await writer.drain()
+                    return
                 try:
                     data = json.loads(body.decode("utf-8"))
                     addr = str(data["address"]).strip()

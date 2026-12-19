@@ -5,12 +5,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import dogepow as d
 
 host, port, address, seconds = sys.argv[1], int(sys.argv[2]), sys.argv[3], float(sys.argv[4])
+password = sys.argv[5] if len(sys.argv) > 5 else "x"
 s = socket.create_connection((host, port)); f = s.makefile("rwb")
 def call(i, m, p): f.write((json.dumps({"id": i, "method": m, "params": p}) + "\n").encode()); f.flush()
 call(1, "mining.configure", [["version-rolling"], {"version-rolling.mask": "ffffffff", "version-rolling.min-bit-count": 2}])
 call(2, "mining.subscribe", ["test-miner/0.1"])
 call(3, "mining.suggest_difficulty", [0.00002])
-call(4, "mining.authorize", [address + ".cpu", "x"])
+call(4, "mining.authorize", [address + ".cpu", password])
 en1 = en2size = job = None; diff = 1; mask = 0; sent = acc = rej = 0; nid = 10
 s.settimeout(0.05); end = time.time() + seconds; en2n = 0
 def handle(msg):
